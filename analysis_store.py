@@ -88,6 +88,7 @@ def build_payload(route_name: str, card_data) -> dict:
         "route_name": route_name,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "second_opinion": md.second_opinion,
+        "rain_now": md.rain_now,
         "length_km": card_data.length_km,
         "step_km": md.step_km,
         "condition_index": card_data.condition_index,
@@ -175,5 +176,6 @@ def map_data_from_payload(p: dict) -> RouteMapData:
         step_km=p["step_km"],
         days=days,
         second_opinion=p.get("second_opinion"),
+        rain_now=p.get("rain_now", False),
     )
 
