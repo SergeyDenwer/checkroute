@@ -56,6 +56,7 @@ class RouteCardData:
     points_sampled:  int   = 0     # total sampled checkpoints
     points_analyzed: int   = 0     # after skipping paved ones
     rain_now:        bool  = False  # идёт дождь прямо сейчас — скрыть шкалу/состояние
+    map_data:        Optional[object] = None  # route_map.RouteMapData для карты трека
 
 
 def compute_condition_index(
