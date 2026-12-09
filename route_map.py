@@ -91,6 +91,39 @@ class MapDay:
     level:    int                 # вердикт 0 (дождь) … 4 (можно)
     statuses: List[str]           # статус каждой контрольной точки (по порядку)
     rain_mm:  float = 0.0         # средние осадки по маршруту за день
+    moisture: List[Optional[int]] = field(default_factory=list)  # влажность слоя, % (None — асфальт/нет данных)
+
+
+# Нижняя граница «грязи» в % от ёмкости слоя (см. STATUS_THRESHOLDS в модели)
+MUD_FROM_PCT = 45
+
+
+@dataclass
+class StretchTrend:
+    moisture_pct: Optional[int]   # средняя влажность участка в выбранный день
+    dry_by: Optional[str]         # первый следующий день, когда участок станет суше «грязи»
+
+
+def stretch_trend(data: "RouteMapData", day_idx: int, st: Stretch) -> StretchTrend:
+    """Средняя влажность точек участка (все проходы туда-обратно) в выбранный день
+    и первый следующий день, когда она опустится ниже границы «грязи»."""
+    spans = [(p.start_km, p.end_km) for p in [st] + st.repeats]
+    members = [i for i, (d, _) in enumerate(data.points)
+               if any(a <= d <= b for a, b in spans)]
+
+    def avg(day):
+        vals = [day.moisture[i] for i in members
+                if i < len(day.moisture) and day.moisture[i] is not None]
+        return round(sum(vals) / len(vals)) if vals else None
+
+    now = avg(data.days[day_idx])
+    dry_by = None
+    for day in data.days[day_idx + 1:]:
+        m = avg(day)
+        if m is not None and m < MUD_FROM_PCT:
+            dry_by = day.label
+            break
+    return StretchTrend(now, dry_by)
 
 
 @dataclass
@@ -516,7 +549,21 @@ def _legend(ctx, map_h, height):
         x += w + gap
 
 
-def stretches_caption(stretches: List[Stretch]) -> str:
+def trend_text(tr: Optional[StretchTrend], last_label: str = "") -> str:
+    """«влажность 65%, подсохнет ~вт 15.12» / «…, до вт 15.12 не подсохнет»."""
+    if tr is None or tr.moisture_pct is None:
+        return ""
+    text = f"влажность {tr.moisture_pct}%"
+    if tr.dry_by:
+        text += f", подсохнет ~{tr.dry_by}"
+    elif last_label:
+        text += f", до {last_label} не подсохнет"
+    return text
+
+
+def stretches_caption(stretches: List[Stretch],
+                      trends: Optional[List[StretchTrend]] = None,
+                      last_label: str = "") -> str:
     """Текст под картой: худшие участки по номерам меток."""
     if not stretches:
         return "✅ Сплошных грязных участков длиннее 0.5 км нет"
@@ -527,4 +574,7 @@ def stretches_caption(stretches: List[Stretch]) -> str:
         spans = ", ".join(f"{p.start_km:.1f}–{p.end_km:.1f}" for p in parts)
         note = " (туда и обратно)" if st.repeats else ""
         lines.append(f"{n}. км {spans} ({st.length_km:.1f} км){note} — {names[st.worst]}")
+        extra = trend_text(trends[n - 1] if trends and n - 1 < len(trends) else None, last_label)
+        if extra:
+            lines.append(f"    {extra}")
     return "\n".join(lines)

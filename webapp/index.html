@@ -239,7 +239,8 @@ function showPoint(latlng) {
   if (p.forest) meta.push("лес");
   if (p.slope >= 3) meta.push(`уклон ${p.slope}°`);
   bits.push(`<span style="color:var(--hint)">${esc(meta.join(" · "))}</span>`);
-  if (dayIdx === 0 && p.moisture_pct != null) bits.push(`влажность слоя ${p.moisture_pct}%`);
+  const m = (day.moisture || [])[i];
+  if (m != null) bits.push(`влажность слоя ${m}%`);
   L.popup({ closeButton: false }).setLatLng([p.lat, p.lon]).setContent(bits.join("<br>")).openOn(map);
 }
 
@@ -269,8 +270,14 @@ function renderSheet() {
   let html = day.stretches.length ? day.stretches.map((s, n) => {
     const spans = s.spans.map(([a, b]) => `км ${a.toFixed(1)}–${b.toFixed(1)}`).join(", ");
     const back = s.spans.length > 1 ? " · туда и обратно" : "";
+    const lastLabel = A.days[A.days.length - 1].label;
+    let trend = "";
+    if (s.moisture_pct != null) {
+      trend = `<small>влажность ${s.moisture_pct}% · ` +
+        (s.dry_by ? `подсохнет ~${esc(s.dry_by)}` : `до ${esc(lastLabel)} не подсохнет`) + `</small>`;
+    }
     return `<div class="st" data-n="${n}"><div class="num" style="background:${COLORS[s.worst]}">${n + 1}</div>
-      <div><b>${s.length_km.toFixed(1)} км — ${names[s.worst]}</b><small>${spans}${back}</small></div></div>`;
+      <div><b>${s.length_km.toFixed(1)} км — ${names[s.worst]}</b><small>${spans}${back}</small>${trend}</div></div>`;
   }).join("") : `<div class="ok">✅ Сплошных грязных участков длиннее 0.5 км нет</div>`;
   html += `<div class="legend">${["dry", "wet", "mud", "swamp", "paved"].map(k =>
     `<span><i style="background:${COLORS[k]}"></i>${STATUS_RU[k]}</span>`).join("")}</div>`;

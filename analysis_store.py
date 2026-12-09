@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 
-from route_map import MapDay, RouteMapData, bad_stretches, nearest_point_index
+from route_map import MapDay, RouteMapData, bad_stretches, nearest_point_index, stretch_trend
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +36,11 @@ def _thin_track(track, cum):
     return keep
 
 
-def _stretch_json(st) -> dict:
+def _stretch_json(st, trend=None) -> dict:
     parts = sorted([st] + st.repeats, key=lambda p: p.start_km)
     return {
+        "moisture_pct": trend.moisture_pct if trend else None,
+        "dry_by": trend.dry_by if trend else None,
         "start_km": round(st.start_km, 2),
         "end_km": round(st.end_km, 2),
         "length_km": round(st.length_km, 2),
@@ -68,7 +70,7 @@ def build_payload(route_name: str, card_data) -> dict:
         points.append({"km": round(d, 2), "lat": round(lat, 6), "lon": round(lon, 6), **info})
 
     days = []
-    for day in md.days:
+    for n, day in enumerate(md.days):
         stretches = bad_stretches(md.for_day(day))
         days.append({
             "date": day.date,
@@ -77,7 +79,8 @@ def build_payload(route_name: str, card_data) -> dict:
             "verdict": VERDICT_LABELS.get(day.level, ""),
             "rain_mm": round(day.rain_mm, 1),
             "statuses": day.statuses,
-            "stretches": [_stretch_json(st) for st in stretches],
+            "moisture": day.moisture,
+            "stretches": [_stretch_json(st, stretch_trend(md, n, st)) for st in stretches],
         })
 
     return {
@@ -159,7 +162,8 @@ def list_recent(limit: int = 30) -> List[dict]:
 def map_data_from_payload(p: dict) -> RouteMapData:
     """Обратно в RouteMapData — чтобы бот мог перерисовать PNG-карту на любой день."""
     days = [MapDay(date=d["date"], label=d["label"], level=d["level"],
-                   statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0)) for d in p["days"]]
+                   statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0),
+                   moisture=d.get("moisture", [])) for d in p["days"]]
     today = days[0].statuses if days else []
     return RouteMapData(
         track=[(t[0], t[1]) for t in p["track"]],

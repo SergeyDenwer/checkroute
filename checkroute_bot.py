@@ -26,7 +26,8 @@ from route_card import (
     BatchCardRenderer, BatchCardData, BatchRouteRow,
 )
 
-from route_map import RouteMapData, MapDay, render_route_map, bad_stretches, stretches_caption
+from route_map import (RouteMapData, MapDay, render_route_map, bad_stretches, stretches_caption,
+                       stretch_trend)
 import analysis_store
 
 # Импортируем логику из v4
@@ -148,7 +149,8 @@ def _render_day_map(map_data: RouteMapData, day_idx: int):
     caption = title + "\n"
     if day.level == 0 and day.rain_mm:
         caption += f"🌧 В этот день дождь, ~{day.rain_mm:.0f} мм\n"
-    caption += stretches_caption(stretches)
+    trends = [stretch_trend(map_data, day_idx, st) for st in stretches]
+    caption += stretches_caption(stretches, trends, last_label=map_data.days[-1].label)
     return png, caption
 
 
@@ -457,7 +459,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     forecast_info = forecast_trail_drying(results, verbose=False)
     today = datetime.now().date()
     map_days = [MapDay(date=today.isoformat(), label="сегодня", level=verdict_level,
-                       statuses=list(point_status))]
+                       statuses=list(point_status),
+                       moisture=[info.get("moisture_pct") for info in point_info])]
 
     if forecast_info and forecast_info.get("daily_stats"):
         per_point = forecast_info.get("per_point", [])
@@ -479,11 +482,13 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
 
             if len(map_days) < 7:
                 statuses = ["paved" if st == "paved" else "nodata" for st in point_status]
+                moisture = [None] * len(point_status)
                 for point, by_date in per_point:
                     if ds["date"] in by_date:
-                        statuses[point["idx"]] = by_date[ds["date"]]
+                        statuses[point["idx"]], moisture[point["idx"]] = by_date[ds["date"]]
                 map_days.append(MapDay(date=ds["date"], label=date_label, level=level,
-                                       statuses=statuses, rain_mm=ds.get("avg_rain", 0.0)))
+                                       statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
+                                       moisture=moisture))
 
     card_data = RouteCardData(
         route_name=route_name or "Маршрут",

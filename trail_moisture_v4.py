@@ -1702,9 +1702,11 @@ def forecast_trail_drying(results, verbose=True):
     return {
         "num_points": len(all_forecasts),
         "daily_stats": daily_stats,
-        # Статус каждой точки по дням: [(point_dict, {date: status_key}), ...]
+        # Состояние каждой точки по дням:
+        # [(point_dict, {date: (status_key, moisture_pct)}), ...]
         "per_point": [
-            (f["point"], {d["date"]: get_status(d["moisture"], d["capacity"])[1]
+            (f["point"], {d["date"]: (get_status(d["moisture"], d["capacity"])[1],
+                                      round(100 * d["moisture"] / d["capacity"]))
                           for d in f["forecast"]})
             for f in all_forecasts
         ],
