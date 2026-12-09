@@ -15,14 +15,30 @@ import time
 import requests
 from datetime import datetime, timedelta
 import argparse
+import hashlib
+import json
 import math
+import os
 
 logger = logging.getLogger(__name__)
 import gpxpy
 from collections import defaultdict
 
 
-SOIL_PARAMS = {"capacity": 15.0, "desorptivity": 3.5, "stage1_ratio": 0.5}
+SOIL_PARAMS = {
+    "capacity": 15.0,
+    "desorptivity": 3.5,
+    "stage1_ratio": 0.5,
+    # Гравитационный дренаж: вода сверх полевой влагоёмкости (доля от capacity)
+    # уходит вглубь, drainage_rate — доля излишка за сутки. Без дренажа вода
+    # покидает слой только испарением, и зимой (ETo < 1 мм/день) грунт не сохнет.
+    "field_capacity_ratio": 0.6,
+    "drainage_rate": 0.5,
+}
+
+# Сколько дней истории погоды прогонять перед текущим днём (разгон модели).
+# Зимой испарение мало, и дожди трёхнедельной давности ещё сидят в грунте.
+HISTORY_DAYS = 45
 
 STATUS_THRESHOLDS = [
     (0.20, "☀️ СУХО", "dry"),
@@ -320,9 +336,19 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
             wind_bonus  = 0.2 * min(1.0, (wind_speed - 4.0) / 4.0)
             evaporation = evaporation + wind_bonus
 
+        # Почва не может испарять больше, чем позволяет атмосфера (Ritchie 1972):
+        # Stage 2 ограничен потенциалом Stage 1. Без этого зимой (ETo 0.2–1 мм/день)
+        # формула Philip давала испарение в разы выше физически возможного.
+        evaporation = min(evaporation, eto * 0.9 * ETO_FACTOR)
+
     evaporation       = min(evaporation, surface_moisture)
     surface_moisture  = surface_moisture + water_input - evaporation
     surface_moisture  = max(0, min(surface_moisture, CAPACITY))
+
+    # Гравитационный дренаж излишка над полевой влагоёмкостью
+    field_capacity = CAPACITY * soil_params.get("field_capacity_ratio", 1.0)
+    if surface_moisture > field_capacity:
+        surface_moisture -= (surface_moisture - field_capacity) * soil_params.get("drainage_rate", 0.0)
 
     return surface_moisture, snow_cover, wet_index, stage2_days
 
@@ -358,6 +384,8 @@ def simulate_moisture(weather_data, soil_params):
         "wet_index": wet_index,
         "snow_cover": snow_cover,
         "stage2_days": stage2_days,
+        # Последний день, уже учтённый в состоянии; прогноз начинается со следующего
+        "last_date": daily["time"][-1] if daily["time"] else None,
     }
 
 
@@ -368,11 +396,15 @@ def simulate_forecast(initial_state, forecast_data, soil_params):
     snow_cover = initial_state.get("snow_cover", 0)
     wet_index = initial_state.get("wet_index", 0.0)
     stage2_days = initial_state.get("stage2_days", 0)
+    last_date   = initial_state.get("last_date")
 
     winds   = daily.get("wind_speed_10m_mean") or []
     results = []
 
     for i in range(len(daily["time"])):
+        # Дни, уже прогнанные по истории (обычно сегодня), не считаем повторно
+        if last_date is not None and daily["time"][i] <= last_date:
+            continue
         temp_mean  = ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
         wind_speed = (winds[i] if i < len(winds) else None) or None
         surface_moisture, snow_cover, wet_index, stage2_days = _simulate_day(
@@ -914,7 +946,7 @@ def _point_in_polygon(lat: float, lon: float, nodes: list) -> bool:
     return inside
 
 
-def fetch_surface_and_forest_batch(lat_lon_pairs: list):
+def _fetch_surface_and_forest_batch_net(lat_lon_pairs: list):
     """
     ОДИН Overpass-запрос для всех точек: поверхности (highway around:30) +
     лесной полог (natural=wood / landuse=forest по bbox маршрута).
@@ -1164,14 +1196,16 @@ def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> li
     return slopes
 
 
-# URL бесплатного DEM-сервиса на базе SRTM 90м (без ключа, без лимитов)
-OPEN_ELEVATION_URL = "https://api.open-elevation.com/api/v1/lookup"
+# Open-Meteo Elevation API (Copernicus DEM GLO-90, без ключа, до 100 точек за запрос).
+# Раньше использовался api.open-elevation.com, но он регулярно отвечал 429 и зависал.
+ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
+ELEVATION_CHUNK = 100
 
 
-def fetch_aspect_batch(lat_lon_pairs: list) -> list:
+def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
     """
-    Вычисляет аспект и уклон рельефа (не трека) для каждой точки по SRTM DEM 90м
-    через Open-Elevation API (бесплатно, без ключа).
+    Вычисляет аспект и уклон рельефа (не трека) для каждой точки по DEM 90м
+    через Open-Meteo Elevation API (бесплатно, без ключа).
 
     Для каждой точки запрашивает 3 высоты: center, north +100м, east +100м.
     LON_OFFSET корректируется по широте: lon_offset = lat_offset / cos(lat),
@@ -1205,13 +1239,20 @@ def fetch_aspect_batch(lat_lon_pairs: list) -> list:
         locations.append({"latitude": lat + LAT_OFFSET, "longitude": lon})
         locations.append({"latitude": lat,              "longitude": lon + lon_offset})
 
+    raw = []
     try:
-        resp = _http_post_retry(OPEN_ELEVATION_URL, json={"locations": locations}, timeout=30)
+        for i in range(0, len(locations), ELEVATION_CHUNK):
+            chunk = locations[i:i + ELEVATION_CHUNK]
+            params = {
+                "latitude":  ",".join(f"{loc['latitude']:.6f}" for loc in chunk),
+                "longitude": ",".join(f"{loc['longitude']:.6f}" for loc in chunk),
+            }
+            resp = _http_get_retry(ELEVATION_URL, params=params, timeout=30, max_retries=4)
+            raw.extend({"elevation": e} for e in resp.json().get("elevation", []))
     except Exception as e:
         logger.warning("fetch_aspect_batch: все попытки провалились: %s", e)
         return [None] * len(lat_lon_pairs)
 
-    raw = resp.json().get("results", [])
     if len(raw) != len(locations):
         logger.warning("fetch_aspect_batch: ожидали %d результатов, получили %d",
                        len(locations), len(raw))
@@ -1227,8 +1268,10 @@ def fetch_aspect_batch(lat_lon_pairs: list) -> list:
             results.append(None)
             continue
 
-        lon_offset = LAT_OFFSET / max(0.01, math.cos(math.radians(lat)))
-        horiz_m    = lon_offset * 111320  # метров на 1° долготы × смещение в °
+        # Смещение по долготе подобрано так, чтобы физически было те же ~100 м
+        # (lon_offset × 111320 × cos(lat)); раньше здесь забывали cos(lat) и
+        # завышали расстояние на ~35% на широте Грузии.
+        horiz_m    = 100.0
 
         dz_dy = (en - ec) / 100.0         # м/м на север (100м фиксировано)
         dz_dx = (ee - ec) / horiz_m       # м/м на восток (реальное расстояние)
@@ -1245,6 +1288,79 @@ def fetch_aspect_batch(lat_lon_pairs: list) -> list:
 
     n_valid = sum(1 for r in results if r is not None)
     logger.info("fetch_aspect_batch: %d/%d valid (aspect, slope)", n_valid, len(lat_lon_pairs))
+    return results
+
+
+# ─────────────────────────── Кэш статических данных ───────────────────────────
+# Покрытие, лес и рельеф вдоль маршрута почти не меняются, а Overpass и
+# Open-Elevation регулярно лежат. Успешные ответы кладём на диск по хэшу точек.
+STATIC_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+STATIC_CACHE_TTL_DAYS = int(os.getenv("STATIC_CACHE_TTL_DAYS", "30"))
+
+
+def _static_cache_path(kind: str, lat_lon_pairs: list) -> str:
+    raw = ";".join(f"{lat:.5f},{lon:.5f}" for lat, lon in lat_lon_pairs)
+    digest = hashlib.sha1(raw.encode()).hexdigest()[:16]
+    return os.path.join(STATIC_CACHE_DIR, f"{kind}_{digest}.json")
+
+
+def _static_cache_get(kind: str, lat_lon_pairs: list, allow_stale: bool = False):
+    path = _static_cache_path(kind, lat_lon_pairs)
+    try:
+        age_days = (time.time() - os.path.getmtime(path)) / 86400
+        if age_days > STATIC_CACHE_TTL_DAYS and not allow_stale:
+            return None
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _static_cache_put(kind: str, lat_lon_pairs: list, value) -> None:
+    try:
+        os.makedirs(STATIC_CACHE_DIR, exist_ok=True)
+        path = _static_cache_path(kind, lat_lon_pairs)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(value, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("static cache write failed: %s", e)
+
+
+def fetch_surface_and_forest_batch(lat_lon_pairs: list):
+    """Покрытия + лесной полог с дисковым кэшем (см. _fetch_surface_and_forest_batch_net)."""
+    cached = _static_cache_get("osm", lat_lon_pairs)
+    if cached is not None:
+        logger.info("fetch_surface_and_forest_batch: cache hit (%d points)", len(lat_lon_pairs))
+        return cached["surfaces"], cached["forest"]
+
+    surfaces, forest = _fetch_surface_and_forest_batch_net(lat_lon_pairs)
+    if surfaces and all(s == "error" for s in surfaces):
+        # Overpass недоступен — лучше устаревшие данные, чем никаких
+        stale = _static_cache_get("osm", lat_lon_pairs, allow_stale=True)
+        if stale is not None:
+            logger.warning("fetch_surface_and_forest_batch: Overpass недоступен, берём устаревший кэш")
+            return stale["surfaces"], stale["forest"]
+    elif surfaces:
+        _static_cache_put("osm", lat_lon_pairs, {"surfaces": surfaces, "forest": forest})
+    return surfaces, forest
+
+
+def fetch_aspect_batch(lat_lon_pairs: list) -> list:
+    """Аспект и уклон рельефа с дисковым кэшем (см. _fetch_aspect_batch_net)."""
+    cached = _static_cache_get("dem", lat_lon_pairs, allow_stale=True)  # рельеф не меняется
+    if cached is not None:
+        logger.info("fetch_aspect_batch: cache hit (%d points)", len(lat_lon_pairs))
+        return [tuple(r) if r is not None else None for r in cached]
+
+    try:
+        results = _fetch_aspect_batch_net(lat_lon_pairs)
+    except Exception as e:  # например, не-JSON ответ сервиса
+        logger.warning("fetch_aspect_batch: %s", e)
+        return [None] * len(lat_lon_pairs)
+    if any(r is not None for r in results):
+        _static_cache_put("dem", lat_lon_pairs, results)
     return results
 
 
@@ -1300,7 +1416,7 @@ def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
 
     if verbose:
         print(f"   Запрашиваю погоду для {len(sampled)} точек (batch Open-Meteo)...")
-    weather_batch = fetch_weather_data_batch(lat_lon_pairs, days_back=14)
+    weather_batch = fetch_weather_data_batch(lat_lon_pairs, days_back=HISTORY_DAYS)
 
     # Уклон из GPX-профиля
     slope_degs = compute_slopes_for_sampled(points, sampled)
@@ -1346,6 +1462,8 @@ def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
                 "wet_index":   state["wet_index"],
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
+                "last_date":   state["last_date"],
+                "soil_params": soil_params,
                 "status_label": status_label,
                 "status_key":   status_key,
             })
@@ -1424,13 +1542,17 @@ def forecast_trail_drying(results, verbose=True):
                 "wet_index":   point["wet_index"],
                 "snow_cover":  point["snow_cover"],
                 "stage2_days": point.get("stage2_days", 0),
+                "last_date":   point.get("last_date"),
             }
-            soil_params = apply_surface_modifiers(
+            # Те же параметры, что использовались для текущего состояния —
+            # иначе прогноз «прыгает» на стыке сегодня → завтра
+            soil_params = point.get("soil_params") or apply_surface_modifiers(
                 SOIL_PARAMS,
                 point.get("surface", "ground"),
                 is_forest=point.get("is_forest", False),
                 slope_deg=point.get("slope_deg", 0.0),
                 aspect_deg=point.get("aspect_deg"),
+                terrain_slope_deg=point.get("terrain_slope_deg"),
             )
             forecast_results = simulate_forecast(initial_state, forecast, soil_params)
             all_forecasts.append({

@@ -47,6 +47,7 @@ from trail_moisture_v4 import (
     haversine_distance,
     SOIL_PARAMS,
     PAVED_SURFACES,
+    HISTORY_DAYS,
 )
 
 # Настройка логирования
@@ -220,7 +221,7 @@ async def analyze_gpx(gpx_path: str, message, route_name: str = ""):
         )
         try:
             weather_batch = await asyncio.to_thread(
-                fetch_weather_data_batch, unpaved_pairs, 14
+                fetch_weather_data_batch, unpaved_pairs, HISTORY_DAYS
             )
             for list_pos, orig_idx in enumerate(unpaved_indices):
                 weather_by_index[orig_idx] = weather_batch[list_pos]
@@ -285,6 +286,8 @@ async def analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 "wet_index":   state["wet_index"],
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
+                "last_date":   state["last_date"],
+                "soil_params": point_soil,
                 "surface":     surface,
                 "is_forest":   is_forest,
                 "slope_deg":   slope_deg,
@@ -404,7 +407,7 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
     if unpaved_pairs:
         try:
             weather_batch = await asyncio.to_thread(
-                fetch_weather_data_batch, unpaved_pairs, 14
+                fetch_weather_data_batch, unpaved_pairs, HISTORY_DAYS
             )
             for list_pos, orig_idx in enumerate(unpaved_indices):
                 weather_by_index[orig_idx] = weather_batch[list_pos]
@@ -467,6 +470,8 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
                 "wet_index":   state["wet_index"],
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
+                "last_date":   state["last_date"],
+                "soil_params": point_soil,
                 "is_forest":   is_forest,
                 "slope_deg":   slope_deg,
                 "aspect_deg":  aspect_deg,
