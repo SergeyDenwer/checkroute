@@ -74,6 +74,22 @@ class RouteMapData:
     track:   List[Tuple[float, float]]          # все точки GPX (lat, lon)
     points:  List[Tuple[float, str]]            # (dist_km, status_key) контрольных точек
     step_km: float = 0.3                        # шаг контрольных точек
+    days:    List["MapDay"] = field(default_factory=list)  # сегодня + прогноз
+
+    def for_day(self, day: "MapDay") -> "RouteMapData":
+        """Те же трек и точки, но статусы на выбранный день."""
+        return RouteMapData(self.track, [(d, st) for (d, _), st in zip(self.points, day.statuses)],
+                            self.step_km)
+
+
+@dataclass
+class MapDay:
+    """Состояние трека на один день — для переключения карты по дням."""
+    date:     str                 # ISO, "2026-12-12"
+    label:    str                 # "сегодня", "завтра", "сб 12.12"
+    level:    int                 # вердикт 0 (дождь) … 4 (можно)
+    statuses: List[str]           # статус каждой контрольной точки (по порядку)
+    rain_mm:  float = 0.0         # средние осадки по маршруту за день
 
 
 @dataclass
@@ -241,7 +257,8 @@ def _pick_zoom(lats, lons, style, inner_w, inner_h) -> int:
 
 
 def render_route_map(data: RouteMapData, style: str = DEFAULT_STYLE,
-                     stretches: Optional[List[Stretch]] = None) -> bytes:
+                     stretches: Optional[List[Stretch]] = None,
+                     title: Optional[str] = None) -> bytes:
     if style not in TILE_STYLES:
         style = "osm"
     cfg = TILE_STYLES[style]
@@ -396,6 +413,9 @@ def render_route_map(data: RouteMapData, style: str = DEFAULT_STYLE,
         if spot:
             _badge(ctx, spot[0], spot[1], str(km), fill=(1, 1, 1), fg=dark, r=13, size=13)
 
+    if title:
+        _title_chip(ctx, title)
+
     # Атрибуция (обязательна по условиям тайлов)
     _attribution(ctx, cfg["attribution"], map_h)
 
@@ -426,6 +446,25 @@ def _badge(ctx, x, y, text, fill, fg, r, size, ring=(0.1, 0.1, 0.1)):
     ext = ctx.text_extents(text)
     ctx.move_to(x - ext.width / 2 - ext.x_bearing, y - ext.height / 2 - ext.y_bearing)
     ctx.set_source_rgb(*fg)
+    ctx.show_text(text)
+
+
+def _title_chip(ctx, text):
+    _font(ctx, 26)
+    ext = ctx.text_extents(text)
+    pad_x, pad_y, x, y = 16, 12, 18, 18
+    w, h = ext.x_advance + 2 * pad_x, 26 + 2 * pad_y
+    ctx.set_source_rgba(0.04, 0.04, 0.04, 0.85)
+    r = 10
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+    ctx.fill()
+    ctx.set_source_rgb(1, 1, 1)
+    ctx.move_to(x + pad_x, y + pad_y + 22)
     ctx.show_text(text)
 
 
