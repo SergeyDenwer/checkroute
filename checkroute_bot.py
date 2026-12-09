@@ -48,6 +48,7 @@ from trail_moisture_v4 import (
     SOIL_PARAMS,
     PAVED_SURFACES,
     HISTORY_DAYS,
+    WeatherLimitError,
 )
 
 # Настройка логирования
@@ -160,6 +161,13 @@ async def analyze_gpx(gpx_path: str, message, route_name: str = ""):
     Анализ GPX.
     Возвращает (RouteCardData, None) при успехе или (None, error_text) при ошибке.
     """
+    try:
+        return await _analyze_gpx(gpx_path, message, route_name)
+    except WeatherLimitError as e:
+        return None, e.user_message()
+
+
+async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     points = parse_gpx(gpx_path)
     if not points:
         return None, "❌ GPX файл пустой или повреждён"
@@ -225,12 +233,16 @@ async def analyze_gpx(gpx_path: str, message, route_name: str = ""):
             )
             for list_pos, orig_idx in enumerate(unpaved_indices):
                 weather_by_index[orig_idx] = weather_batch[list_pos]
+        except WeatherLimitError:
+            raise
         except Exception as e:
             logger.warning("Weather batch error: %s", e)
         try:
             rain_now, rain_now_mm = await asyncio.to_thread(
                 check_current_rain_batch, unpaved_pairs
             )
+        except WeatherLimitError:
+            raise
         except Exception as e:
             logger.warning("Rain check error: %s", e)
 
@@ -411,12 +423,16 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
             )
             for list_pos, orig_idx in enumerate(unpaved_indices):
                 weather_by_index[orig_idx] = weather_batch[list_pos]
+        except WeatherLimitError:
+            raise
         except Exception as e:
             logger.warning("batch weather error for route %s: %s", gpx_path, e)
         try:
             rain_now, _ = await asyncio.to_thread(
                 check_current_rain_batch, unpaved_pairs
             )
+        except WeatherLimitError:
+            raise
         except Exception as e:
             logger.warning("batch rain check error for route %s: %s", gpx_path, e)
 
@@ -564,6 +580,7 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     route_results = []
     done_lines: list[str] = []
     total_files = len(gpx_files)
+    limit_error = None
 
     for file_idx, gpx_file in enumerate(gpx_files):
         route_name = os.path.splitext(gpx_file)[0].replace('_', ' ')
@@ -601,12 +618,18 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 done_lines.append(f"  {route_name} — {verdict_text}")
             else:
                 done_lines.append(f"  {route_name} — ⚠️ нет данных")
+        except WeatherLimitError as e:
+            limit_error = e
+            break
         except Exception as e:
             logger.error(f"Batch error for {gpx_file}: {e}")
             done_lines.append(f"  {route_name} — ❌ ошибка")
 
     if not route_results:
-        await status_msg.edit_text("❌ Не удалось проанализировать ни одного маршрута")
+        await status_msg.edit_text(
+            limit_error.user_message() if limit_error
+            else "❌ Не удалось проанализировать ни одного маршрута"
+        )
         return
 
     # Сортируем: лучшие сверху (выше level = лучше, ниже ci = лучше)
@@ -668,6 +691,11 @@ async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await update.message.reply_photo(photo=png, reply_markup=reply_markup)
+    if limit_error:
+        await update.message.reply_text(
+            f"Проанализировано {len(route_results)} из {total_files} маршрутов.\n"
+            + limit_error.user_message()
+        )
 
 
 async def route_detail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):

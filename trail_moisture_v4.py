@@ -143,6 +143,35 @@ def get_point_at_distance(points, target_dist_km):
 
 
 
+class WeatherLimitError(Exception):
+    """Open-Meteo исчерпал часовой/дневной лимит — повторять запросы бессмысленно."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+    def user_message(self) -> str:
+        if "Daily" in self.reason:
+            when = "завтра"
+        else:
+            when = f"после {(datetime.now() + timedelta(hours=1)).strftime('%H')}:00"
+        return (
+            "⏳ Погодный сервис (Open-Meteo) исчерпал лимит запросов.\n"
+            f"Попробуй {when}."
+        )
+
+
+def _raise_if_quota_exhausted(resp) -> None:
+    """429 от Open-Meteo с часовым/дневным лимитом → WeatherLimitError (минутный ретраим)."""
+    try:
+        reason = resp.json().get("reason", "")
+    except ValueError:
+        return
+    if "Hourly" in reason or "Daily" in reason:
+        logger.warning("Open-Meteo: %s", reason)
+        raise WeatherLimitError(reason)
+
+
 def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
     """
     GET-запрос с экспоненциальным backoff. Долбит до победного.
@@ -155,6 +184,8 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
             resp = requests.get(url, params=params, timeout=timeout)
             if resp.status_code == 200:
                 return resp
+            if resp.status_code == 429:
+                _raise_if_quota_exhausted(resp)
             if resp.status_code in (429, 503, 504):
                 delay = min(base_delay * (2 ** attempt), 120)
                 logger.warning("GET %s HTTP %s, retry %d/%d через %ds",
@@ -163,6 +194,8 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
                 time.sleep(delay)
                 continue
             raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        except WeatherLimitError:
+            raise
         except requests.exceptions.Timeout:
             delay = min(base_delay * (2 ** attempt), 120)
             logger.warning("GET %s timeout, retry %d/%d через %ds",
@@ -651,7 +684,42 @@ def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float)
     return "ground"
 
 
+# Точки трека идут через ~300 м, а осадки в моделях Open-Meteo считаются клетками
+# 7–11 км. Температура уточняется по высоте каждой координаты, поэтому группируем
+# не крупнее ~1 км (0.01°): осадки не теряются, рельеф по температуре сохраняется,
+# а запросов (и расход лимита Open-Meteo) в ~3 раза меньше.
+WEATHER_CELL_DEG = 0.01
+
+
+def _group_by_cell(lat_lon_pairs: list):
+    """Возвращает (представитель каждой ячейки, индекс ячейки для каждой точки).
+    Представитель — первая точка трека в ячейке, а не центр ячейки: так высота
+    (и поправка температуры) берётся на самом треке."""
+    cells, cell_of, index = [], {}, []
+    for lat, lon in lat_lon_pairs:
+        key = (round(lat / WEATHER_CELL_DEG), round(lon / WEATHER_CELL_DEG))
+        if key not in cell_of:
+            cell_of[key] = len(cells)
+            cells.append((lat, lon))
+        index.append(cell_of[key])
+    return cells, index
+
+
 def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = 14) -> list:
+    """История погоды для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
+    cells, index = _group_by_cell(lat_lon_pairs)
+    data = _fetch_weather_data_batch_net(cells, days_back)
+    return [data[i] for i in index]
+
+
+def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
+    """Прогноз для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
+    cells, index = _group_by_cell(lat_lon_pairs)
+    data = _fetch_forecast_batch_net(cells, days_ahead)
+    return [data[i] for i in index]
+
+
+def _fetch_weather_data_batch_net(lat_lon_pairs: list, days_back: int = 14) -> list:
     """
     Open-Meteo archive API: один запрос для всех точек (CSV координаты).
     Возвращает список weather-dict'ов в том же порядке.
@@ -682,7 +750,7 @@ def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = 14) -> list:
     return data if isinstance(data, list) else [data]
 
 
-def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
+def _fetch_forecast_batch_net(lat_lon_pairs: list, days_ahead: int = 16) -> list:
     """
     Open-Meteo forecast API: один запрос для всех точек (CSV координаты).
     Возвращает список forecast-dict'ов в том же порядке.
@@ -719,6 +787,7 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3) -> 
     """
     if not lat_lon_pairs:
         return False, 0.0
+    lat_lon_pairs, _ = _group_by_cell(lat_lon_pairs)
 
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -764,6 +833,8 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3) -> 
         logger.info("check_current_rain: avg %.2f mm (3h window) across %d points", avg_mm, valid_points)
         return avg_mm >= threshold_mm, avg_mm
 
+    except WeatherLimitError:
+        raise
     except Exception as e:
         logger.warning("check_current_rain_batch error: %s", e)
         return False, 0.0
@@ -1525,6 +1596,8 @@ def forecast_trail_drying(results, verbose=True):
     lat_lon_pairs = [(p["lat"], p["lon"]) for p in forecast_points]
     try:
         forecasts_data = fetch_forecast_batch(lat_lon_pairs, days_ahead=16)
+    except WeatherLimitError:
+        raise
     except Exception as e:
         if verbose:
             print(f"   ⚠️ Ошибка батч-прогноза: {e}")
