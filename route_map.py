@@ -75,6 +75,7 @@ class RouteMapData:
     points:  List[Tuple[float, str]]            # (dist_km, status_key) контрольных точек
     step_km: float = 0.3                        # шаг контрольных точек
     days:    List["MapDay"] = field(default_factory=list)  # сегодня + прогноз
+    info:    List[dict] = field(default_factory=list)      # по точкам: покрытие, лес, влажность
 
     def for_day(self, day: "MapDay") -> "RouteMapData":
         """Те же трек и точки, но статусы на выбранный день."""
@@ -233,17 +234,26 @@ def _fetch_tile(style: str, z: int, x: int, y: int) -> Optional[bytes]:
 
 # ─────────────────────────────── Рендер ──────────────────────────────────────
 
-def _status_along_track(track, points, step_km) -> Tuple[List[float], List[str]]:
-    """Кумулятивная дистанция и статус для каждой точки трека
-    (статус ближайшей по дистанции контрольной точки)."""
+def nearest_point_index(track, points) -> Tuple[List[float], List[int]]:
+    """Кумулятивная дистанция каждой точки трека и индекс ближайшей
+    (по дистанции вдоль трека) контрольной точки."""
     cum = _cumulative_km(track)
-    statuses = []
+    idx = []
     j = 0
     for d in cum:
         while j + 1 < len(points) and abs(points[j + 1][0] - d) <= abs(points[j][0] - d):
             j += 1
-        statuses.append(points[j][1] if points else "nodata")
-    return cum, statuses
+        idx.append(j)
+    return cum, idx
+
+
+def _status_along_track(track, points, step_km) -> Tuple[List[float], List[str]]:
+    """Кумулятивная дистанция и статус для каждой точки трека
+    (статус ближайшей по дистанции контрольной точки)."""
+    cum, idx = nearest_point_index(track, points)
+    if not points:
+        return cum, ["nodata"] * len(track)
+    return cum, [points[j][1] for j in idx]
 
 
 def _pick_zoom(lats, lons, style, inner_w, inner_h) -> int:

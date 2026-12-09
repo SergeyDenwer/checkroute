@@ -15,10 +15,9 @@ import os
 import logging
 import tempfile
 import time
-import uuid
-from collections import OrderedDict
 from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+                      MenuButtonWebApp, WebAppInfo)
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
 from route_card import (
@@ -28,6 +27,7 @@ from route_card import (
 )
 
 from route_map import RouteMapData, MapDay, render_route_map, bad_stretches, stretches_caption
+import analysis_store
 
 # Импортируем логику из v4
 from trail_moisture_v4 import (
@@ -115,21 +115,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 
-# Последние анализы — для переключения карты по дням без пересчёта.
-# Живут в памяти процесса: после рестарта бота кнопки старых карт не работают.
-MAX_STORED_ANALYSES = 30
-_analyses: "OrderedDict[str, dict]" = OrderedDict()
-
-
-def _store_analysis(route_name: str, map_data: RouteMapData) -> str:
-    aid = uuid.uuid4().hex[:10]
-    _analyses[aid] = {"route_name": route_name, "map_data": map_data}
-    while len(_analyses) > MAX_STORED_ANALYSES:
-        _analyses.popitem(last=False)
-    return aid
+# Адрес Mini App (https). Если задан — под картой кнопка интерактивной карты
+# и кнопка меню бота.
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").rstrip("/")
 
 
 def _days_keyboard(aid: str, days: list, selected: int) -> InlineKeyboardMarkup:
+    """Кнопки дней (сегодня + 6) и, если настроено, кнопка Mini App."""
     buttons = []
     for i, day in enumerate(days):
         text = f"{VERDICT_EMOJI.get(day.level, '❓')} {day.label.capitalize()}"
@@ -137,6 +129,9 @@ def _days_keyboard(aid: str, days: list, selected: int) -> InlineKeyboardMarkup:
             text = f"· {text} ·"
         buttons.append(InlineKeyboardButton(text, callback_data=f"d:{aid}:{i}"))
     rows = [buttons[:4], buttons[4:]] if len(buttons) > 4 else [buttons]
+    if WEBAPP_URL:
+        rows.append([InlineKeyboardButton(
+            "🗺 Интерактивная карта", web_app=WebAppInfo(url=f"{WEBAPP_URL}/?a={aid}&d={selected}"))])
     return InlineKeyboardMarkup([r for r in rows if r])
 
 
@@ -168,7 +163,7 @@ async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
             pass
         try:
             map_png, caption = await asyncio.to_thread(_render_day_map, map_data, 0)
-            aid = _store_analysis(card_data.route_name, map_data)
+            aid = analysis_store.save(analysis_store.build_payload(card_data.route_name, card_data))
             keyboard = _days_keyboard(aid, map_data.days, 0)
         except Exception as e:
             logger.warning("Route map failed: %s", e)
@@ -191,12 +186,12 @@ async def day_map_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await query.answer()
         return
-    stored = _analyses.get(aid)
-    if stored is None or day_idx >= len(stored["map_data"].days):
-        await query.answer("Анализ устарел — пришли GPX ещё раз", show_alert=True)
+    payload = analysis_store.load(aid)
+    if payload is None or day_idx >= len(payload["days"]):
+        await query.answer("Анализ не найден — пришли GPX ещё раз", show_alert=True)
         return
-    await query.answer(f"Рисую: {stored['map_data'].days[day_idx].label}")
-    map_data = stored["map_data"]
+    map_data = analysis_store.map_data_from_payload(payload)
+    await query.answer(f"Рисую: {map_data.days[day_idx].label}")
     try:
         png, caption = await asyncio.to_thread(_render_day_map, map_data, day_idx)
         await query.edit_message_media(
@@ -360,6 +355,12 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
         except Exception as e:
             logger.warning("Rain check error: %s", e)
 
+    # Данные точек для подсказок в Mini App
+    point_info = [{"surface": surfaces[i] if i < len(surfaces) else "error",
+                   "forest": bool(forest_flags[i]) if i < len(forest_flags) else False,
+                   "slope": round(slope_degs[i], 1) if i < len(slope_degs) else 0.0}
+                  for i in range(len(sampled))]
+
     # Фаза 3: симуляция (чистые вычисления)
     await message.edit_text(header + "🔬 Симулирую влажность...")
     progress_lines: list[str] = []
@@ -424,6 +425,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 "status_key":   status_key,
             })
             point_status[idx] = status_key
+            point_info[idx]["moisture_pct"] = round(100 * state["moisture"] / state["capacity"])
             progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} → {status_label}")
         except Exception as e:
             errors += 1
@@ -500,6 +502,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
             points=[(s[3], st) for s, st in zip(sampled, point_status)],
             step_km=adaptive_sample_km(total_distance),
             days=map_days,
+            info=point_info,
         ),
     )
 
@@ -843,6 +846,30 @@ async def route_detail_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await send_route_result(query.message, status_msg, card_data)
 
 
+async def _post_init(application: Application) -> None:
+    """Кнопка меню рядом с полем ввода открывает Mini App (если настроена)."""
+    if not WEBAPP_URL:
+        return
+    try:
+        await application.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Карта", web_app=WebAppInfo(url=f"{WEBAPP_URL}/"))
+        )
+    except Exception as e:
+        logger.warning("set_chat_menu_button failed: %s", e)
+
+
+async def app_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /app — открыть Mini App со списком последних маршрутов."""
+    if not WEBAPP_URL:
+        await update.message.reply_text("Mini App не настроен (нет WEBAPP_URL)")
+        return
+    await update.message.reply_text(
+        "🗺 Последние маршруты",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+            "Открыть", web_app=WebAppInfo(url=f"{WEBAPP_URL}/"))]]),
+    )
+
+
 def main():
     """Запуск бота"""
     token = os.environ.get('TELEGRAM_BOT_TOKEN')
@@ -855,12 +882,13 @@ def main():
     print("🛤 Запускаю CheckRoute...")
     
     # Создаём приложение
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(_post_init).build()
     
     # Регистрируем обработчики
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("batch", batch_command))
+    app.add_handler(CommandHandler("app", app_command))
     app.add_handler(CallbackQueryHandler(route_detail_callback, pattern="^r:"))
     app.add_handler(CallbackQueryHandler(day_map_callback, pattern="^d:"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_gpx))
