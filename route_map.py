@@ -76,6 +76,7 @@ class RouteMapData:
     step_km: float = 0.3                        # шаг контрольных точек
     days:    List["MapDay"] = field(default_factory=list)  # сегодня + прогноз
     info:    List[dict] = field(default_factory=list)      # по точкам: покрытие, лес, влажность
+    second_opinion: Optional[dict] = None                  # сверка с Open-Meteo (на сегодня)
 
     def for_day(self, day: "MapDay") -> "RouteMapData":
         """Те же трек и точки, но статусы на выбранный день."""
@@ -91,7 +92,28 @@ class MapDay:
     level:    int                 # вердикт 0 (дождь) … 4 (можно)
     statuses: List[str]           # статус каждой контрольной точки (по порядку)
     rain_mm:  float = 0.0         # средние осадки по маршруту за день
-    moisture: List[Optional[int]] = field(default_factory=list)  # влажность слоя, % (None — асфальт/нет данных)
+    moisture: List[Optional[int]] = field(default_factory=list)  # индекс влажности, % (None — асфальт/нет данных)
+    phases:   List[Optional[str]] = field(default_factory=list)  # мерзлота: None | "frozen" | "thaw"
+
+
+def frost_caption(day: "MapDay") -> str:
+    """Строка о мерзлоте на грунтовых участках дня (или пусто)."""
+    soil = [i for i, st in enumerate(day.statuses) if st not in ("paved", "nodata")]
+    if not soil or not day.phases:
+        return ""
+    def share(ph):
+        n = sum(1 for i in soil if i < len(day.phases) and day.phases[i] == ph)
+        return round(100 * n / len(soil))
+    lines = []
+    if share("frozen"):
+        lines.append(f"❄️ Мёрзлый грунт на {share('frozen')}% грунтовки — держит, пока не оттает")
+    if share("snow"):
+        lines.append(f"🌨 Под снегом {share('snow')}% грунтовки")
+    if share("frozen_am"):
+        lines.append(f"🌅 Утром мёрзло, днём оттаивает на {share('frozen_am')}% грунтовки — после обеда грязь")
+    if share("thaw"):
+        lines.append(f"🫠 Оттаивает поверх мерзлоты на {share('thaw')}% грунтовки — грязь, вода не уходит")
+    return "\n".join(lines)
 
 
 # Нижняя граница «грязи» в % от ёмкости слоя (см. STATUS_THRESHOLDS в модели)
@@ -112,8 +134,10 @@ def stretch_trend(data: "RouteMapData", day_idx: int, st: Stretch) -> StretchTre
                if any(a <= d <= b for a, b in spans)]
 
     def avg(day):
+        # Мёрзлые точки «сухие» только пока мороз — это не подсыхание
         vals = [day.moisture[i] for i in members
-                if i < len(day.moisture) and day.moisture[i] is not None]
+                if i < len(day.moisture) and day.moisture[i] is not None
+                and not (i < len(day.phases) and day.phases[i] == "frozen")]
         return round(sum(vals) / len(vals)) if vals else None
 
     now = avg(data.days[day_idx])

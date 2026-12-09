@@ -27,7 +27,7 @@ from route_card import (
 )
 
 from route_map import (RouteMapData, MapDay, render_route_map, bad_stretches, stretches_caption,
-                       stretch_trend)
+                       stretch_trend, frost_caption)
 import analysis_store
 
 # Импортируем логику из v4
@@ -41,6 +41,8 @@ from trail_moisture_v4 import (
     fetch_weather_data_batch,
     fetch_forest_flags_batch,
     fetch_aspect_batch,
+    fetch_clay_batch,
+    soil_second_opinion,
     compute_slopes_for_sampled,
     apply_surface_modifiers,
     simulate_moisture,
@@ -149,6 +151,11 @@ def _render_day_map(map_data: RouteMapData, day_idx: int):
     caption = title + "\n"
     if day.level == 0 and day.rain_mm:
         caption += f"🌧 В этот день дождь, ~{day.rain_mm:.0f} мм\n"
+    frost = frost_caption(day)
+    if frost:
+        caption += frost + "\n"
+    if day_idx == 0 and map_data.second_opinion:
+        caption += map_data.second_opinion["text"] + "\n"
     trends = [stretch_trend(map_data, day_idx, st) for st in stretches]
     caption += stretches_caption(stretches, trends, last_label=map_data.days[-1].label)
     return png, caption
@@ -325,6 +332,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     # Фаза 1б: аспект склона из SRTM DEM (Open-Elevation, один батч POST)
     await message.edit_text(header + "🧭 Определяю ориентацию склонов (DEM)...")
     aspect_degs = await asyncio.to_thread(fetch_aspect_batch, lat_lon_pairs)
+    clay_pcts = await asyncio.to_thread(fetch_clay_batch, lat_lon_pairs)
 
     # Фаза 2: погода только для грунтовых точек (один запрос к Open-Meteo)
     unpaved_indices = [
@@ -396,18 +404,20 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                                                  is_forest=is_forest,
                                                  slope_deg=slope_deg,
                                                  aspect_deg=aspect_deg,
-                                                 terrain_slope_deg=terrain_slope_deg)
+                                                 terrain_slope_deg=terrain_slope_deg,
+                                                 clay_pct=clay_pcts[idx] if idx < len(clay_pcts) else None)
             state = simulate_moisture(weather, point_soil)
-            status_label, status_key = get_status(state["moisture"], state["capacity"])
+            status_label, status_key = state["status_label"], state["status_key"]
             logger.info(
                 "point km=%.1f surface=%s forest=%s slope=%.1f° aspect=%s "
-                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f "
-                "moisture=%.2f capacity=%.2f snow_cover=%.1f → %s",
+                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% "
+                "moisture=%.2f capacity=%.2f idx=%.2f frost=%s snow_cover=%.1f → %s",
                 dist_km, surface, is_forest, slope_deg,
                 f"{aspect_deg:.0f}°" if aspect_deg is not None else "flat",
                 point_soil["capacity"], point_soil["desorptivity"],
-                point_soil["eto_factor"], point_soil["degree_day_factor"],
-                state["moisture"], state["capacity"], state["snow_cover"],
+                point_soil["eto_factor"], point_soil["degree_day_factor"], point_soil["clay_pct"],
+                state["moisture"], state["capacity"], state["index"], state["phase"],
+                state["snow_cover"],
                 status_key,
             )
             results.append({
@@ -420,6 +430,11 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
                 "last_date":   state["last_date"],
+                "frost":       state["frost"],
+                "index":       state["index"],
+                "phase":       state["phase"],
+                "index_history": state["index_history"],
+                "clay_pct":    point_soil["clay_pct"] if point_soil["clay_known"] else None,
                 "soil_params": point_soil,
                 "surface":     surface,
                 "is_forest":   is_forest,
@@ -429,7 +444,9 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 "status_key":   status_key,
             })
             point_status[idx] = status_key
-            point_info[idx]["moisture_pct"] = round(100 * state["moisture"] / state["capacity"])
+            point_info[idx]["moisture_pct"] = round(100 * state["index"])
+            if point_soil["clay_known"]:
+                point_info[idx]["clay"] = round(point_soil["clay_pct"])
             progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} → {status_label}")
         except Exception as e:
             errors += 1
@@ -457,10 +474,17 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     # и состояние каждой точки по дням для карты (сегодня + 6 дней)
     forecast_rows = []
     forecast_info = forecast_trail_drying(results, verbose=False)
+    second_opinion = await asyncio.to_thread(soil_second_opinion, results)
+    if second_opinion:
+        logger.info("second opinion: %s", second_opinion)
     today = datetime.now().date()
+    phase_today = [None] * len(point_status)
+    for r in results:
+        phase_today[r["idx"]] = r.get("phase")
     map_days = [MapDay(date=today.isoformat(), label="сегодня", level=verdict_level,
                        statuses=list(point_status),
-                       moisture=[info.get("moisture_pct") for info in point_info])]
+                       moisture=[info.get("moisture_pct") for info in point_info],
+                       phases=phase_today)]
 
     if forecast_info and forecast_info.get("daily_stats"):
         per_point = forecast_info.get("per_point", [])
@@ -483,12 +507,14 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
             if len(map_days) < 7:
                 statuses = ["paved" if st == "paved" else "nodata" for st in point_status]
                 moisture = [None] * len(point_status)
+                phases = [None] * len(point_status)
                 for point, by_date in per_point:
                     if ds["date"] in by_date:
-                        statuses[point["idx"]], moisture[point["idx"]] = by_date[ds["date"]]
+                        i = point["idx"]
+                        statuses[i], moisture[i], phases[i] = by_date[ds["date"]]
                 map_days.append(MapDay(date=ds["date"], label=date_label, level=level,
                                        statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
-                                       moisture=moisture))
+                                       moisture=moisture, phases=phases))
 
     card_data = RouteCardData(
         route_name=route_name or "Маршрут",
@@ -510,6 +536,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
             step_km=adaptive_sample_km(total_distance),
             days=map_days,
             info=point_info,
+            second_opinion=second_opinion,
         ),
     )
 
@@ -539,6 +566,7 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
 
     surfaces, forest_flags = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
     aspect_degs            = await asyncio.to_thread(fetch_aspect_batch,             lat_lon_pairs)
+    clay_pcts              = await asyncio.to_thread(fetch_clay_batch,               lat_lon_pairs)
 
     unpaved_indices = [
         i for i, s in enumerate(surfaces)
@@ -596,18 +624,20 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
                                                  is_forest=is_forest,
                                                  slope_deg=slope_deg,
                                                  aspect_deg=aspect_deg,
-                                                 terrain_slope_deg=terrain_slope_deg)
+                                                 terrain_slope_deg=terrain_slope_deg,
+                                                 clay_pct=clay_pcts[idx] if idx < len(clay_pcts) else None)
             state = simulate_moisture(weather, point_soil)
-            status_label, status_key = get_status(state["moisture"], state["capacity"])
+            status_label, status_key = state["status_label"], state["status_key"]
             logger.info(
                 "batch point km=%.1f surface=%s forest=%s slope=%.1f° aspect=%s "
-                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f "
-                "moisture=%.2f capacity=%.2f snow_cover=%.1f → %s",
+                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% "
+                "moisture=%.2f capacity=%.2f idx=%.2f frost=%s snow_cover=%.1f → %s",
                 dist_km, surface, is_forest, slope_deg,
                 f"{aspect_deg:.0f}°" if aspect_deg is not None else "flat",
                 point_soil["capacity"], point_soil["desorptivity"],
-                point_soil["eto_factor"], point_soil["degree_day_factor"],
-                state["moisture"], state["capacity"], state["snow_cover"],
+                point_soil["eto_factor"], point_soil["degree_day_factor"], point_soil["clay_pct"],
+                state["moisture"], state["capacity"], state["index"], state["phase"],
+                state["snow_cover"],
                 status_key,
             )
             results.append({
@@ -619,6 +649,11 @@ async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progr
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
                 "last_date":   state["last_date"],
+                "frost":       state["frost"],
+                "index":       state["index"],
+                "phase":       state["phase"],
+                "index_history": state["index_history"],
+                "clay_pct":    point_soil["clay_pct"] if point_soil["clay_known"] else None,
                 "soil_params": point_soil,
                 "is_forest":   is_forest,
                 "slope_deg":   slope_deg,

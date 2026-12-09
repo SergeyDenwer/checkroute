@@ -40,12 +40,129 @@ SOIL_PARAMS = {
 # Зимой испарение мало, и дожди трёхнедельной давности ещё сидят в грунте.
 HISTORY_DAYS = 45
 
+# Границы статусов по индексу влажности (wetness_index, 0…1). Индекс — это
+# влажность слоя, пересчитанная так, что границы одинаковы для любой почвы:
+# реальные пороги зависят от текстуры (см. apply_texture).
 STATUS_THRESHOLDS = [
     (0.20, "☀️ СУХО", "dry"),
     (0.45, "🟠 ВЛАЖНО", "wet"),
     (0.75, "🔴 ГРЯЗЬ", "mud"),
     (1.00, "💀 МЕСИВО", "swamp"),
 ]
+
+# ── Текстура почвы ────────────────────────────────────────────────────────────
+# Доля глины (SoilGrids, 0–5 см) задаёт полевую влагоёмкость (FC), скорость
+# дренажа, скорость высыхания и порог «непроезжаемо».
+#   Порог проходимости: θ ≤ 0.95·FC для песков … 0.85·FC для глин
+#   (Devine, Dahlke & O'Geen 2022, Soil & Tillage Research; правила лесозаготовок
+#   Зап. Австралии). Глине FC выше и до порога её доводит только испарение —
+#   дренаж останавливается выше (Dexter & Bird 2001).
+DEFAULT_CLAY_PCT = 25.0   # суглинок — если SoilGrids не знает точку
+
+
+def _by_clay(clay: float, sandy: float, clayey: float, lo: float = 10.0, hi: float = 45.0) -> float:
+    t = min(1.0, max(0.0, (clay - lo) / (hi - lo)))
+    return sandy + (clayey - sandy) * t
+
+
+def apply_texture(soil_params: dict, clay_pct) -> dict:
+    """Параметры, зависящие от доли глины, %. None → суглинок по умолчанию."""
+    clay = clay_pct if clay_pct is not None else DEFAULT_CLAY_PCT
+    return {
+        **soil_params,
+        "clay_pct":             clay,
+        "clay_known":           clay_pct is not None,
+        "field_capacity_ratio": _by_clay(clay, 0.45, 0.75),
+        "drainage_rate":        _by_clay(clay, 0.80, 0.25),
+        "desorptivity":         soil_params["desorptivity"] * _by_clay(clay, 1.3, 0.5),
+        "mud_from_fc":          _by_clay(clay, 0.95, 0.85, 10.0, 40.0),
+    }
+
+
+# ── Мёрзлый грунт ─────────────────────────────────────────────────────────────
+# Глубина промерзания/оттаивания по упрощённому уравнению Стефана:
+#   z = K·√(n·DD), DD — сумма градусо-суток мороза (оттепели), n — коэффициент
+#   «воздух → поверхность» (снег изолирует). K≈5.6 см/√(°C·сут) для влажного
+#   суглинка, Стефан завышает — берём 4.
+# Правила проходимости — по FASST (Frankenstein & Koenig 2004, ERDC/CRREL SR-04-1):
+#   промёрзло ≥ несколько см и сверху не оттаяло → держит;
+#   оттаял тонкий слой поверх мерзлоты → худшая грязь: вода не уходит вниз.
+FROST_K_CM = 4.0
+FROST_SOLID_CM = 3.0      # мерзлота держит велосипед
+THAW_WET_CM = 1.0         # оттаявший сверху слой уже пачкается
+SNOW_INSULATES_MM = 50.0  # снег глубже 5 см заметно изолирует грунт
+
+
+DAY_THAW_TMAX = 1.0       # днём выше — верх мерзлоты к обеду оттаивает
+
+
+def _update_frost(frost, temp_mean: float, snow_cover_mm: float, t_max: float = None):
+    """Шаг суток. frost = (F, T): накопленный мороз и оттепель, °C·сут.
+    Возвращает новый (F, T) и фазу:
+      None        — мерзлоты нет;
+      "frozen"    — промёрзло и днём не оттаивает — держит;
+      "frozen_am" — промёрзло, но днём выше +1 °C: утром держит, к обеду грязь;
+      "thaw"      — оттаял слой поверх мерзлоты — грязь, вода не уходит;
+      "snow"      — лежит снег глубже 5 см: статус по влажности грунта, отдельная пометка."""
+    F, T = frost
+    snowy = snow_cover_mm > SNOW_INSULATES_MM
+    if temp_mean < 0:
+        dd = -temp_mean * (0.3 if snowy else 0.7)
+        refreeze = min(T, dd)          # сначала промерзает оттаявший верх
+        T -= refreeze
+        F += dd - refreeze
+    elif temp_mean > 0 and F > 0:
+        T += temp_mean * (0.2 if snowy else 1.0)
+        if T >= F:                     # оттаяло на всю глубину промерзания
+            F, T = 0.0, 0.0
+    frost_cm = FROST_K_CM * math.sqrt(F)
+    thaw_cm = FROST_K_CM * math.sqrt(T)
+    phase = None
+    if snowy:
+        phase = "snow"
+    elif F > 0:
+        if thaw_cm >= THAW_WET_CM:
+            phase = "thaw"
+        elif frost_cm >= FROST_SOLID_CM:
+            phase = "frozen"
+            if t_max is not None and t_max > DAY_THAW_TMAX and not snowy:
+                phase = "frozen_am"
+    return (F, T), phase
+
+
+def wetness_index(moisture: float, capacity: float, soil_params: dict, phase=None) -> float:
+    """Влажность, приведённая к общей шкале статусов (0…1, границы 0.20/0.45/0.75).
+
+    Опорные точки в долях ёмкости слоя, FC — полевая влагоёмкость:
+      0.4·FC → 0.20 (суше — сухо), mud_from_fc·FC → 0.45 (начало грязи),
+      FC + 0.4·(1−FC) → 0.75 (вода стоит — месиво).
+    Мерзлота: «frozen» — твёрдо (не выше «сухо»); «thaw» и «frozen_am» —
+    не ниже грязи, если грунт не сухой (оценка на середину дня)."""
+    r = moisture / capacity if capacity else 0.0
+    if "mud_from_fc" not in soil_params:
+        idx = r                                     # старые параметры без текстуры
+    else:
+        fc = soil_params["field_capacity_ratio"]
+        knots = [(0.0, 0.0), (0.4 * fc, 0.20), (soil_params["mud_from_fc"] * fc, 0.45),
+                 (fc + 0.4 * (1 - fc), 0.75), (1.0, 1.0)]
+        idx = 1.0
+        for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+            if r <= x1:
+                idx = y0 + (y1 - y0) * (r - x0) / (x1 - x0) if x1 > x0 else y1
+                break
+    if phase == "frozen":
+        idx = min(idx, 0.15)
+    elif phase in ("thaw", "frozen_am") and idx >= 0.20:
+        idx = max(idx, 0.50)
+    return max(0.0, min(1.0, idx))
+
+
+def index_status(index: float):
+    """(label, key) статуса по индексу влажности."""
+    for threshold, label, key in STATUS_THRESHOLDS:
+        if index < threshold:
+            return label, key
+    return STATUS_THRESHOLDS[-1][1], STATUS_THRESHOLDS[-1][2]
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
@@ -287,7 +404,7 @@ def fetch_forecast(lat, lon, days_ahead=16):
 
 
 def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cover, wet_index,
-                  stage2_days, soil_params, *, wind_speed=None):
+                  stage2_days, soil_params, *, wind_speed=None, frost_phase=None):
     """Один шаг симуляции влажности (один день).
 
     stage2_days — счётчик последовательных суток в Stage 2 (Philip's formula).
@@ -374,13 +491,17 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
         # формула Philip давала испарение в разы выше физически возможного.
         evaporation = min(evaporation, eto * 0.9 * ETO_FACTOR)
 
+    if frost_phase == "frozen":
+        evaporation *= 0.3   # со льда — только сублимация
+
     evaporation       = min(evaporation, surface_moisture)
     surface_moisture  = surface_moisture + water_input - evaporation
     surface_moisture  = max(0, min(surface_moisture, CAPACITY))
 
-    # Гравитационный дренаж излишка над полевой влагоёмкостью
+    # Гравитационный дренаж излишка над полевой влагоёмкостью.
+    # Под мерзлотой воде некуда уходить — дренажа нет (под снегом грунт обычно талый).
     field_capacity = CAPACITY * soil_params.get("field_capacity_ratio", 1.0)
-    if surface_moisture > field_capacity:
+    if frost_phase in (None, "snow") and surface_moisture > field_capacity:
         surface_moisture -= (surface_moisture - field_capacity) * soil_params.get("drainage_rate", 0.0)
 
     return surface_moisture, snow_cover, wet_index, stage2_days
@@ -395,51 +516,15 @@ def simulate_moisture(weather_data, soil_params):
     stage2_days = 0
 
     winds = daily.get("wind_speed_10m_mean") or []
+    tmaxs = daily.get("temperature_2m_max") or []
+    frost, phase = (0.0, 0.0), None
+    index_history = []
 
     for i in range(len(daily["time"])):
         wind_speed = (winds[i] if i < len(winds) else None) or None
-        surface_moisture, snow_cover, wet_index, stage2_days = _simulate_day(
-            temp_mean=daily["temperature_2m_mean"][i] or 0,
-            rain=daily["rain_sum"][i] or 0,
-            snowfall_cm=daily["snowfall_sum"][i] or 0,
-            eto=daily["et0_fao_evapotranspiration"][i] or 0,
-            surface_moisture=surface_moisture,
-            snow_cover=snow_cover,
-            wet_index=wet_index,
-            stage2_days=stage2_days,
-            soil_params=soil_params,
-            wind_speed=wind_speed,
-        )
-
-    return {
-        "moisture": surface_moisture,
-        "capacity": soil_params["capacity"],
-        "wet_index": wet_index,
-        "snow_cover": snow_cover,
-        "stage2_days": stage2_days,
-        # Последний день, уже учтённый в состоянии; прогноз начинается со следующего
-        "last_date": daily["time"][-1] if daily["time"] else None,
-    }
-
-
-def simulate_forecast(initial_state, forecast_data, soil_params):
-    """Симуляция с прогнозом погоды, возвращает результаты по дням."""
-    daily = forecast_data["daily"]
-    surface_moisture = initial_state["moisture"]
-    snow_cover = initial_state.get("snow_cover", 0)
-    wet_index = initial_state.get("wet_index", 0.0)
-    stage2_days = initial_state.get("stage2_days", 0)
-    last_date   = initial_state.get("last_date")
-
-    winds   = daily.get("wind_speed_10m_mean") or []
-    results = []
-
-    for i in range(len(daily["time"])):
-        # Дни, уже прогнанные по истории (обычно сегодня), не считаем повторно
-        if last_date is not None and daily["time"][i] <= last_date:
-            continue
-        temp_mean  = ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
-        wind_speed = (winds[i] if i < len(winds) else None) or None
+        temp_mean = daily["temperature_2m_mean"][i] or 0
+        t_max = tmaxs[i] if i < len(tmaxs) else None
+        frost, phase = _update_frost(frost, temp_mean, snow_cover, t_max)
         surface_moisture, snow_cover, wet_index, stage2_days = _simulate_day(
             temp_mean=temp_mean,
             rain=daily["rain_sum"][i] or 0,
@@ -451,11 +536,69 @@ def simulate_forecast(initial_state, forecast_data, soil_params):
             stage2_days=stage2_days,
             soil_params=soil_params,
             wind_speed=wind_speed,
+            frost_phase=phase,
+        )
+        index_history.append(wetness_index(surface_moisture, soil_params["capacity"],
+                                           soil_params, phase))
+
+    index = wetness_index(surface_moisture, soil_params["capacity"], soil_params, phase)
+    status_label, status_key = index_status(index)
+    return {
+        "moisture": surface_moisture,
+        "capacity": soil_params["capacity"],
+        "wet_index": wet_index,
+        "snow_cover": snow_cover,
+        "stage2_days": stage2_days,
+        # Последний день, уже учтённый в состоянии; прогноз начинается со следующего
+        "last_date": daily["time"][-1] if daily["time"] else None,
+        "frost": frost,
+        "phase": phase,
+        "index": index,
+        "index_history": index_history,   # индекс по дням истории, для сверки с Open-Meteo
+        "status_label": status_label,
+        "status_key": status_key,
+    }
+
+
+def simulate_forecast(initial_state, forecast_data, soil_params):
+    """Симуляция с прогнозом погоды, возвращает результаты по дням."""
+    daily = forecast_data["daily"]
+    surface_moisture = initial_state["moisture"]
+    snow_cover = initial_state.get("snow_cover", 0)
+    wet_index = initial_state.get("wet_index", 0.0)
+    stage2_days = initial_state.get("stage2_days", 0)
+    last_date   = initial_state.get("last_date")
+    frost       = tuple(initial_state.get("frost") or (0.0, 0.0))
+
+    winds   = daily.get("wind_speed_10m_mean") or []
+    results = []
+
+    for i in range(len(daily["time"])):
+        # Дни, уже прогнанные по истории (обычно сегодня), не считаем повторно
+        if last_date is not None and daily["time"][i] <= last_date:
+            continue
+        temp_mean  = ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
+        wind_speed = (winds[i] if i < len(winds) else None) or None
+        frost, phase = _update_frost(frost, temp_mean, snow_cover, daily["temperature_2m_max"][i])
+        surface_moisture, snow_cover, wet_index, stage2_days = _simulate_day(
+            temp_mean=temp_mean,
+            rain=daily["rain_sum"][i] or 0,
+            snowfall_cm=daily["snowfall_sum"][i] or 0,
+            eto=daily["et0_fao_evapotranspiration"][i] or 0,
+            surface_moisture=surface_moisture,
+            snow_cover=snow_cover,
+            wet_index=wet_index,
+            stage2_days=stage2_days,
+            soil_params=soil_params,
+            wind_speed=wind_speed,
+            frost_phase=phase,
         )
         results.append({
             "date": daily["time"][i],
             "moisture": surface_moisture,
             "capacity": soil_params["capacity"],
+            "index": wetness_index(surface_moisture, soil_params["capacity"], soil_params, phase),
+            "phase": phase,
             "rain": daily["rain_sum"][i] or 0,
             "wet_index": wet_index,
             "snow_cover": snow_cover,
@@ -691,13 +834,13 @@ def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float)
 WEATHER_CELL_DEG = 0.01
 
 
-def _group_by_cell(lat_lon_pairs: list):
+def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
     """Возвращает (представитель каждой ячейки, индекс ячейки для каждой точки).
     Представитель — первая точка трека в ячейке, а не центр ячейки: так высота
     (и поправка температуры) берётся на самом треке."""
     cells, cell_of, index = [], {}, []
     for lat, lon in lat_lon_pairs:
-        key = (round(lat / WEATHER_CELL_DEG), round(lon / WEATHER_CELL_DEG))
+        key = (round(lat / cell_deg), round(lon / cell_deg))
         if key not in cell_of:
             cell_of[key] = len(cells)
             cells.append((lat, lon))
@@ -738,6 +881,7 @@ def _fetch_weather_data_batch_net(lat_lon_pairs: list, days_back: int = 14) -> l
         "end_date": end_date,
         "daily": ",".join([
             "temperature_2m_mean",
+            "temperature_2m_max",
             "rain_sum",
             "snowfall_sum",
             "et0_fao_evapotranspiration",
@@ -776,6 +920,95 @@ def _fetch_forecast_batch_net(lat_lon_pairs: list, days_ahead: int = 16) -> list
 
     data = _http_get_retry(url, params=params, timeout=60).json()
     return data if isinstance(data, list) else [data]
+
+
+# ── Второе мнение: влажность почвы из модели Open-Meteo ──────────────────────
+# Модели погоды (ICON/ECMWF/GFS) считают влажность почвы сами, на сетке ~10 км.
+# Абсолютные значения у них свои, поэтому сравниваем не м³/м³ с нашим индексом,
+# а «насколько сегодня мокро относительно последних 45 дней» — процентиль.
+SOIL_REF_CELL_DEG = 0.1
+
+
+def _percentile_of_last(values: list):
+    """Доля предыдущих значений, которые ниже последнего, % (None — мало данных)."""
+    vals = [v for v in values if v is not None]
+    if len(vals) < 10:
+        return None
+    last, past = vals[-1], vals[:-1]
+    return round(100 * sum(1 for v in past if v < last) / len(past))
+
+
+def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> list:
+    """По точкам: {"moisture": [суточные средние слоя 1–3 см, …, сегодня],
+    "soil_t_min_today": мин. температура почвы на 6 см сегодня} (или None)."""
+    if not lat_lon_pairs:
+        return []
+    cells, index = _group_by_cell(lat_lon_pairs, SOIL_REF_CELL_DEG)
+    params = {
+        "latitude": ",".join(str(lat) for lat, lon in cells),
+        "longitude": ",".join(str(lon) for lat, lon in cells),
+        "hourly": "soil_moisture_1_to_3cm,soil_temperature_6cm",
+        "past_days": days_back,
+        "forecast_days": 1,
+        "temporal_resolution": "hourly_6",
+        "timezone": "auto",
+    }
+    data = _http_get_retry("https://api.open-meteo.com/v1/forecast", params=params,
+                           timeout=60, max_retries=3).json()
+    data = data if isinstance(data, list) else [data]
+
+    per_cell = []
+    for d in data:
+        h = d.get("hourly") or {}
+        by_day = defaultdict(list)
+        temps_today = []
+        times = h.get("time") or []
+        today = times[-1][:10] if times else None
+        for t, m, temp in zip(times, h.get("soil_moisture_1_to_3cm") or [],
+                              h.get("soil_temperature_6cm") or []):
+            if m is not None:
+                by_day[t[:10]].append(m)
+            if t[:10] == today and temp is not None:
+                temps_today.append(temp)
+        days = sorted(by_day)
+        per_cell.append({
+            "moisture": [sum(by_day[k]) / len(by_day[k]) for k in days],
+            "soil_t_min_today": min(temps_today) if temps_today else None,
+        })
+    return [per_cell[i] if i < len(per_cell) else None for i in index]
+
+
+def soil_second_opinion(results: list):
+    """Сверка нашего состояния с моделью почвы Open-Meteo по грунтовым точкам.
+    Возвращает {"om_pct", "our_pct", "soil_t_min", "agree", "text"} или None."""
+    pts = [r for r in results if r.get("index_history")]
+    if not pts:
+        return None
+    try:
+        ref = fetch_soil_reference([(r["lat"], r["lon"]) for r in pts])
+    except WeatherLimitError:
+        return None   # не ради второго мнения тратить последние запросы
+    except Exception as e:
+        logger.warning("soil_second_opinion: %s", e)
+        return None
+
+    om = [_percentile_of_last(x["moisture"]) for x in ref if x]
+    ours = [_percentile_of_last(r["index_history"]) for r in pts]
+    om = [v for v in om if v is not None]
+    ours = [v for v in ours if v is not None]
+    if not om or not ours:
+        return None
+    om_pct, our_pct = round(sum(om) / len(om)), round(sum(ours) / len(ours))
+    temps = [x["soil_t_min_today"] for x in ref if x and x["soil_t_min_today"] is not None]
+    soil_t_min = min(temps) if temps else None
+    agree = abs(om_pct - our_pct) <= 30
+
+    text = (f"🛰 Open-Meteo: почва сегодня влажнее, чем {om_pct}% дней за {HISTORY_DAYS} дн. "
+            f"(у нас {our_pct}%) — " + ("сходится" if agree else "расходится, прогноз менее надёжен"))
+    if soil_t_min is not None and soil_t_min <= 0:
+        text += f"; почва на 6 см до {soil_t_min:.0f}°C"
+    return {"om_pct": om_pct, "our_pct": our_pct, "soil_t_min": soil_t_min,
+            "agree": agree, "text": text}
 
 
 def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3) -> tuple:
@@ -908,7 +1141,8 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
                             is_forest: bool = False,
                             slope_deg: float = 0.0,
                             aspect_deg: float = None,
-                            terrain_slope_deg: float = None) -> dict:
+                            terrain_slope_deg: float = None,
+                            clay_pct: float = None) -> dict:
     """
     Возвращает копию soil_params, скорректированную под тип покрытия,
     растительный полог, уклон и аспект склона.
@@ -993,7 +1227,7 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
         "is_forest":         is_forest,
     }
 
-    return result
+    return apply_texture(result, clay_pct)
 
 
 def _point_in_polygon(lat: float, lon: float, nodes: list) -> bool:
@@ -1435,6 +1669,23 @@ def fetch_aspect_batch(lat_lon_pairs: list) -> list:
     return results
 
 
+def fetch_clay_batch(lat_lon_pairs: list) -> list:
+    """Доля глины, % (SoilGrids), с дисковым кэшем навсегда: почва не меняется.
+    При сбое — список None (модель возьмёт суглинок по умолчанию)."""
+    cached = _static_cache_get("clay", lat_lon_pairs, allow_stale=True)
+    if cached is not None:
+        return cached
+    try:
+        from soilgrids import fetch_clay_batch as _net
+        clay = _net(lat_lon_pairs)
+    except Exception as e:
+        logger.warning("fetch_clay_batch: SoilGrids недоступен: %s", e)
+        return [None] * len(lat_lon_pairs)
+    if any(c is not None for c in clay):
+        _static_cache_put("clay", lat_lon_pairs, clay)
+    return clay
+
+
 def get_status(moisture, capacity):
     """Возвращает статус и ключ"""
     pct = moisture / capacity
@@ -1484,6 +1735,7 @@ def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
     if verbose:
         print(f"   Запрашиваю аспект склонов (SRTM DEM)...")
     aspect_results = fetch_aspect_batch(lat_lon_pairs)
+    clay = fetch_clay_batch(lat_lon_pairs)
 
     if verbose:
         print(f"   Запрашиваю погоду для {len(sampled)} точек (batch Open-Meteo)...")
@@ -1517,9 +1769,10 @@ def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
                 slope_deg=slope_deg,
                 aspect_deg=aspect_deg,
                 terrain_slope_deg=terrain_slope_deg,
+                clay_pct=clay[idx] if idx < len(clay) else None,
             )
             state = simulate_moisture(weather, soil_params)
-            status_label, status_key = get_status(state["moisture"], state["capacity"])
+            status_label, status_key = state["status_label"], state["status_key"]
 
             results.append({
                 "lat": lat, "lon": lon, "elevation": elev,
@@ -1534,6 +1787,8 @@ def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
                 "snow_cover":  state["snow_cover"],
                 "stage2_days": state["stage2_days"],
                 "last_date":   state["last_date"],
+                "frost":       state["frost"],
+                "clay_pct":    soil_params["clay_pct"] if soil_params["clay_known"] else None,
                 "soil_params": soil_params,
                 "status_label": status_label,
                 "status_key":   status_key,
@@ -1616,6 +1871,7 @@ def forecast_trail_drying(results, verbose=True):
                 "snow_cover":  point["snow_cover"],
                 "stage2_days": point.get("stage2_days", 0),
                 "last_date":   point.get("last_date"),
+                "frost":       point.get("frost"),
             }
             # Те же параметры, что использовались для текущего состояния —
             # иначе прогноз «прыгает» на стыке сегодня → завтра
@@ -1626,6 +1882,7 @@ def forecast_trail_drying(results, verbose=True):
                 slope_deg=point.get("slope_deg", 0.0),
                 aspect_deg=point.get("aspect_deg"),
                 terrain_slope_deg=point.get("terrain_slope_deg"),
+                clay_pct=point.get("clay_pct"),
             )
             forecast_results = simulate_forecast(initial_state, forecast, soil_params)
             all_forecasts.append({
@@ -1664,11 +1921,10 @@ def forecast_trail_drying(results, verbose=True):
         for f in all_forecasts:
             if day_idx < len(f["forecast"]):
                 m = f["forecast"][day_idx]["moisture"]
-                c = f["forecast"][day_idx]["capacity"]
                 total_moisture += m
                 total_rain += f["forecast"][day_idx].get("rain", 0)
 
-                _, status_key = get_status(m, c)
+                _, status_key = index_status(f["forecast"][day_idx]["index"])
                 if status_key == "dry":
                     dry_count += 1
                 elif status_key == "wet":
@@ -1703,10 +1959,11 @@ def forecast_trail_drying(results, verbose=True):
         "num_points": len(all_forecasts),
         "daily_stats": daily_stats,
         # Состояние каждой точки по дням:
-        # [(point_dict, {date: (status_key, moisture_pct)}), ...]
+        # [(point_dict, {date: (status_key, индекс влажности %, фаза мерзлоты)}), ...]
         "per_point": [
-            (f["point"], {d["date"]: (get_status(d["moisture"], d["capacity"])[1],
-                                      round(100 * d["moisture"] / d["capacity"]))
+            (f["point"], {d["date"]: (index_status(d["index"])[1],
+                                      round(100 * d["index"]),
+                                      d.get("phase"))
                           for d in f["forecast"]})
             for f in all_forecasts
         ],
