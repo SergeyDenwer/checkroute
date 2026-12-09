@@ -238,9 +238,15 @@ function showPoint(latlng) {
   const meta = [SURFACE_RU[p.surface] || p.surface];
   if (p.forest) meta.push("лес");
   if (p.slope >= 3) meta.push(`уклон ${p.slope}°`);
+  if (p.clay != null) meta.push(`глина ${p.clay}%`);
   bits.push(`<span style="color:var(--hint)">${esc(meta.join(" · "))}</span>`);
   const m = (day.moisture || [])[i];
-  if (m != null) bits.push(`влажность слоя ${m}%`);
+  if (m != null) bits.push(`влажность ${m}%`);
+  const ph = (day.phases || [])[i];
+  if (ph === "frozen") bits.push("❄️ мёрзлый грунт — держит");
+  if (ph === "snow") bits.push("🌨 под снегом");
+  if (ph === "frozen_am") bits.push("🌅 утром мёрзло, днём оттаивает");
+  if (ph === "thaw") bits.push("🫠 оттаивает поверх мерзлоты");
   L.popup({ closeButton: false }).setLatLng([p.lat, p.lon]).setContent(bits.join("<br>")).openOn(map);
 }
 
@@ -263,6 +269,15 @@ function renderSheet() {
 
   let note = "";
   if (day.level === 0 && day.rain_mm) note = `дождь ~${Math.round(day.rain_mm)} мм`;
+  const soil = day.statuses.map((s, i) => i).filter(i => !["paved", "nodata"].includes(day.statuses[i]));
+  const share = ph => soil.length ? Math.round(100 * soil.filter(i => (day.phases || [])[i] === ph).length / soil.length) : 0;
+  const notes = [];
+  if (share("frozen")) notes.push(`❄️ мёрзло ${share("frozen")}%`);
+  if (share("snow")) notes.push(`🌨 снег ${share("snow")}%`);
+  if (share("frozen_am")) notes.push(`🌅 мёрзло только утром ${share("frozen_am")}%`);
+  if (share("thaw")) notes.push(`🫠 оттаивает ${share("thaw")}%`);
+  if (dayIdx === 0 && A.second_opinion && A.second_opinion.text) notes.push(esc(A.second_opinion.text));
+  if (notes.length) note = [note, ...notes].filter(Boolean).join(" · ");
   $("verdict").innerHTML = `<span class="vbadge" style="background:${LEVEL_COLORS[day.level]}">${esc(day.verdict)}</span>` +
     `<span class="vnote">${note}</span>`;
 

@@ -80,12 +80,14 @@ def build_payload(route_name: str, card_data) -> dict:
             "rain_mm": round(day.rain_mm, 1),
             "statuses": day.statuses,
             "moisture": day.moisture,
+            "phases": day.phases,
             "stretches": [_stretch_json(st, stretch_trend(md, n, st)) for st in stretches],
         })
 
     return {
         "route_name": route_name,
         "created_at": datetime.now().isoformat(timespec="seconds"),
+        "second_opinion": md.second_opinion,
         "length_km": card_data.length_km,
         "step_km": md.step_km,
         "condition_index": card_data.condition_index,
@@ -163,7 +165,8 @@ def map_data_from_payload(p: dict) -> RouteMapData:
     """Обратно в RouteMapData — чтобы бот мог перерисовать PNG-карту на любой день."""
     days = [MapDay(date=d["date"], label=d["label"], level=d["level"],
                    statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0),
-                   moisture=d.get("moisture", [])) for d in p["days"]]
+                   moisture=d.get("moisture", []),
+                   phases=d.get("phases", [])) for d in p["days"]]
     today = days[0].statuses if days else []
     return RouteMapData(
         track=[(t[0], t[1]) for t in p["track"]],
@@ -171,5 +174,6 @@ def map_data_from_payload(p: dict) -> RouteMapData:
                 for n, pt in enumerate(p["points"])],
         step_km=p["step_km"],
         days=days,
+        second_opinion=p.get("second_opinion"),
     )
 
