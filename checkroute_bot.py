@@ -61,6 +61,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# httpx на INFO пишет каждый запрос с полным URL, а в URL Telegram API — токен бота
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 ROUTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes")
 
