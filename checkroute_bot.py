@@ -16,7 +16,7 @@ import logging
 import tempfile
 import time
 from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
 from route_card import (
@@ -24,6 +24,8 @@ from route_card import (
     compute_condition_index, verdict_from_ci,
     BatchCardRenderer, BatchCardData, BatchRouteRow,
 )
+
+from route_map import RouteMapData, render_route_map, bad_stretches, stretches_caption
 
 # Импортируем логику из v4
 from trail_moisture_v4 import (
@@ -111,6 +113,37 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 
+async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
+    """Карточка + карта трека одним альбомом; подпись — худшие участки.
+    Если карта не получилась, отправляем только карточку."""
+    card_png = RouteCardRenderer().render(card_data)
+    map_png, caption = None, None
+    if card_data.map_data is not None:
+        try:
+            await status_msg.edit_text("🗺 Рисую карту...")
+        except Exception:
+            pass
+        try:
+            stretches = bad_stretches(card_data.map_data)
+            map_png = await asyncio.to_thread(
+                render_route_map, card_data.map_data, stretches=stretches
+            )
+            caption = stretches_caption(stretches)
+        except Exception as e:
+            logger.warning("Route map failed: %s", e)
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+    if map_png:
+        await reply_to.reply_media_group([
+            InputMediaPhoto(card_png, caption=caption),
+            InputMediaPhoto(map_png),
+        ])
+    else:
+        await reply_to.reply_photo(photo=card_png)
+
+
 async def handle_gpx(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработка GPX файла"""
     message = update.message
@@ -141,12 +174,7 @@ async def handle_gpx(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if error:
             await status_msg.edit_text(error, parse_mode='HTML')
         else:
-            png = RouteCardRenderer().render(card_data)
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
-            await message.reply_photo(photo=png)
+            await send_route_result(message, status_msg, card_data)
 
     except Exception as e:
         logger.error(f"Error processing GPX: {e}")
@@ -202,6 +230,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     results = []
     errors = 0
     skipped_paved = 0
+    # Статус каждой контрольной точки для карты (включая асфальт и пропуски)
+    point_status = ["nodata"] * len(sampled)
 
     lat_lon_pairs = [(lat, lon) for lat, lon, elev, dist_km in sampled]
 
@@ -263,6 +293,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 continue
             if surface in PAVED_SURFACES:
                 skipped_paved += 1
+                point_status[idx] = "paved"
                 progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} (пропущено)")
                 continue
 
@@ -307,6 +338,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                 "status_label": status_label,
                 "status_key":   status_key,
             })
+            point_status[idx] = status_key
             progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} → {status_label}")
         except Exception as e:
             errors += 1
@@ -379,6 +411,11 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
         points_sampled=len(sampled),
         points_analyzed=len(results),
         rain_now=rain_now,
+        map_data=RouteMapData(
+            track=[(p[0], p[1]) for p in points],
+            points=[(s[3], st) for s, st in zip(sampled, point_status)],
+            step_km=adaptive_sample_km(total_distance),
+        ),
     )
 
     return card_data, None
@@ -718,12 +755,7 @@ async def route_detail_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if error:
         await status_msg.edit_text(error, parse_mode='HTML')
     else:
-        png = RouteCardRenderer().render(card_data)
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-        await query.message.reply_photo(photo=png)
+        await send_route_result(query.message, status_msg, card_data)
 
 
 def main():
