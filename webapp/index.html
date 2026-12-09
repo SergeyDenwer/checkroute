@@ -76,6 +76,21 @@
   .dots { margin-top: 5px; display: flex; gap: 4px; }
   .dots span { width: 22px; height: 6px; border-radius: 3px; }
   .empty, .error { padding: 30px 20px; text-align: center; color: var(--hint); }
+  .tabs { display: flex; gap: 6px; margin: 4px 16px 12px; }
+  .tab { flex: 1; padding: 8px 0; border-radius: 10px; border: 0; background: var(--sec-bg);
+    color: var(--text); font-size: 15px; font-weight: 600; }
+  .tab.sel { background: var(--accent); color: var(--accent-text); }
+  table.grid { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
+  .grid col.c-name { width: 34%; } .grid col.c-del { width: 34px; }
+  .grid th { font-size: 11px; font-weight: 600; color: var(--hint); padding: 4px 1px; cursor: pointer; }
+  .grid th.sort { color: var(--accent); }
+  .grid th small { display: block; font-weight: 400; }
+  .grid td { padding: 3px 1px; border-bottom: 1px solid var(--sec-bg); }
+  .grid td.name { padding: 9px 4px 9px 16px; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-weight: 600; }
+  .grid .cell { height: 26px; border-radius: 6px; cursor: pointer; }
+  .grid .cell.none { background: var(--sec-bg); cursor: default; }
+  .grid td.del { width: 30px; text-align: center; color: var(--hint); cursor: pointer; padding-right: 10px; }
 
   .mk { border-radius: 50%; color: #fff; font-weight: 700; display: flex; align-items: center;
     justify-content: center; border: 2.5px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
@@ -100,7 +115,10 @@
   <div class="body" id="body"></div>
 </div>
 
-<div class="list" id="list"><h2>Последние маршруты</h2><div id="items"></div></div>
+<div class="list" id="list">
+  <div class="tabs"><button class="tab" data-tab="routes">⭐ Мои маршруты</button><button class="tab" data-tab="recent">🕘 Последние</button></div>
+  <div id="items"></div>
+</div>
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
@@ -121,8 +139,8 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-async function api(path) {
-  const r = await fetch(path, { headers: { "X-Telegram-Init-Data": tg ? tg.initData : "" } });
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "X-Telegram-Init-Data": tg ? tg.initData : "" } });
   if (!r.ok) {
     let msg = r.status;
     try { msg = (await r.json()).detail || msg; } catch (e) {}
@@ -320,34 +338,101 @@ function closeList() {
   if (tg) tg.BackButton.hide();
 }
 
-async function openList() {
+let listTab = "routes";
+let sortDate = null;     // по какому дню сортировать таблицу
+let LIB = [];
+
+async function openList(tab) {
+  if (tab) listTab = tab;
   $("list").classList.add("open");
   if (tg) tg.BackButton.show();
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("sel", b.dataset.tab === listTab));
   $("items").innerHTML = `<div class="empty">Загружаю…</div>`;
   try {
-    const { items } = await api("/api/analyses");
-    if (!items.length) {
-      $("items").innerHTML = `<div class="empty">Пока пусто. Пришли боту GPX-файл.</div>`;
-      return;
+    if (listTab === "routes") {
+      LIB = (await api("/api/library")).items;
+      renderLibrary();
+    } else {
+      renderRecent((await api("/api/analyses")).items);
     }
-    $("items").innerHTML = items.map(it => {
-      const when = new Date(it.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
-      const dots = it.days.map(d => `<span title="${esc(d.label)}" style="background:${LEVEL_COLORS[d.level]}"></span>`).join("");
-      return `<div class="item" data-id="${esc(it.id)}"><b>${esc(it.route_name)}</b><br>
-        <small>${it.length_km.toFixed(1)} км · ${when}</small><div class="dots">${dots}</div></div>`;
-    }).join("");
   } catch (e) {
     $("items").innerHTML = `<div class="error">Не удалось загрузить: ${esc(e.message)}</div>`;
   }
 }
 
-$("items").addEventListener("click", (e) => {
+function renderRecent(items) {
+  if (!items.length) {
+    $("items").innerHTML = `<div class="empty">Пока пусто. Пришли боту GPX-файл.</div>`;
+    return;
+  }
+  $("items").innerHTML = items.map(it => {
+    const when = new Date(it.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    const dots = it.days.map(d => `<span title="${esc(d.label)}" style="background:${LEVEL_COLORS[d.level]}"></span>`).join("");
+    return `<div class="item" data-id="${esc(it.id)}"><b>${esc(it.route_name)}</b><br>
+      <small>${it.length_km.toFixed(1)} км · ${when}</small><div class="dots">${dots}</div></div>`;
+  }).join("");
+}
+
+// Таблица «мои маршруты × дни»: клетка — вердикт, тап — карта маршрута на этот день
+function renderLibrary() {
+  if (!LIB.length) {
+    $("items").innerHTML = `<div class="empty">Список пуст. Пришли боту GPX и нажми «⭐ В мои маршруты».</div>`;
+    return;
+  }
+  const today = new Date(); today.setHours(12);
+  const dates = [...Array(7)].map((_, i) => {
+    const d = new Date(today); d.setDate(d.getDate() + i);
+    return d.toISOString().slice(0, 10);
+  });
+  if (!dates.includes(sortDate)) sortDate = dates[0];
+  const WD = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+  const head = dates.map((d, i) => {
+    const dt = new Date(d + "T12:00");
+    const top = i === 0 ? "сег" : i === 1 ? "зав" : WD[dt.getDay()];
+    return `<th data-date="${d}" class="${d === sortDate ? "sort" : ""}">${top}<small>${d.slice(8)}</small></th>`;
+  }).join("");
+  const level = (r, d) => { const x = r.days.find(z => z.date === d); return x ? x.level : -1; };
+  const rows = [...LIB].sort((a, b) => level(b, sortDate) - level(a, sortDate) || a.name.localeCompare(b.name));
+  const body = rows.map(r => {
+    const cells = dates.map(d => {
+      const i = r.days.findIndex(z => z.date === d);
+      if (i < 0 || !r.aid) return `<td><div class="cell none"></div></td>`;
+      const lv = r.days[i].level;
+      return `<td><div class="cell" style="background:${LEVEL_COLORS[lv]}" data-aid="${esc(r.aid)}" data-i="${i}" title="${esc(r.days[i].label)}"></div></td>`;
+    }).join("");
+    return `<tr><td class="name">${esc(r.name)}</td>${cells}<td class="del" data-rid="${esc(r.id)}" data-name="${esc(r.name)}">✕</td></tr>`;
+  }).join("");
+  const stale = LIB.some(r => !r.aid || !r.days.length || r.days[0].date !== dates[0]);
+  $("items").innerHTML = `<table class="grid"><colgroup><col class="c-name">${dates.map(() => "<col>").join("")}<col class="c-del"></colgroup>` +
+    `<tr><th></th>${head}<th></th></tr>${body}</table>` +
+    `<div class="ok">${stale ? "Часть маршрутов посчитана не сегодня — запусти /batch в боте. " : ""}` +
+    `Тап по клетке — карта на этот день, по дню в шапке — сортировка.</div>`;
+}
+
+$("list").addEventListener("click", async (e) => {
+  const tab = e.target.closest(".tab");
+  if (tab) { openList(tab.dataset.tab); return; }
+  const th = e.target.closest("th[data-date]");
+  if (th) { sortDate = th.dataset.date; renderLibrary(); return; }
+  const cell = e.target.closest(".cell[data-aid]");
+  if (cell) { closeList(); loadAnalysis(cell.dataset.aid, +cell.dataset.i); return; }
+  const del = e.target.closest(".del");
+  if (del) {
+    const go = async () => {
+      try {
+        await api(`/api/library/${encodeURIComponent(del.dataset.rid)}`, { method: "DELETE" });
+        LIB = LIB.filter(r => r.id !== del.dataset.rid);
+        renderLibrary();
+      } catch (err) { $("items").insertAdjacentHTML("afterbegin", `<div class="error">${esc(err.message)}</div>`); }
+    };
+    if (tg && tg.showConfirm) tg.showConfirm(`Убрать «${del.dataset.name}» из моих маршрутов?`, ok => ok && go());
+    else go();
+    return;
+  }
   const it = e.target.closest(".item");
-  if (!it) return;
-  closeList();
-  loadAnalysis(it.dataset.id, 0);
+  if (it) { closeList(); loadAnalysis(it.dataset.id, 0); }
 });
-$("btnList").addEventListener("click", openList);
+$("btnList").addEventListener("click", () => openList());
 if (tg) tg.BackButton.onClick(closeList);
 
 // ── Загрузка ─────────────────────────────────────────────────────────────────
@@ -369,7 +454,9 @@ async function loadAnalysis(id, day) {
 
 (async function init() {
   const id = params.get("a");
-  if (id) {
+  if (params.get("view") === "routes") {
+    openList("routes");
+  } else if (id) {
     loadAnalysis(id, +(params.get("d") || 0));
   } else {
     try {

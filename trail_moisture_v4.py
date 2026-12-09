@@ -848,17 +848,62 @@ def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
     return cells, index
 
 
+# Погода по ячейкам кэшируется на диске: пересекающиеся маршруты и повторный
+# /batch в течение нескольких часов не тратят запросы к Open-Meteo.
+WEATHER_CACHE_TTL_S = int(os.getenv("WEATHER_CACHE_TTL_MIN", "120")) * 60
+
+
+def _weather_cache_file(kind: str, lat: float, lon: float, days: int) -> str:
+    ix, iy = round(lat / WEATHER_CELL_DEG), round(lon / WEATHER_CELL_DEG)
+    return os.path.join(STATIC_CACHE_DIR, "weather", f"{kind}_{days}_{ix}_{iy}.json")
+
+
+def _cached_by_cell(kind: str, cells: list, days: int, fetch_net) -> list:
+    """Данные по ячейкам: свежие из кэша, остальные одним запросом."""
+    import time as _time
+    out = [None] * len(cells)
+    missing = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    for i, (lat, lon) in enumerate(cells):
+        path = _weather_cache_file(kind, lat, lon, days)
+        try:
+            if _time.time() - os.path.getmtime(path) < WEATHER_CACHE_TTL_S:
+                with open(path, encoding="utf-8") as f:
+                    cached = json.load(f)
+                if cached.get("_day") == today:      # не тянуть вчерашний день через полночь
+                    out[i] = cached["data"]
+                    continue
+        except (OSError, ValueError, KeyError):
+            pass
+        missing.append(i)
+    if missing:
+        fresh = fetch_net([cells[i] for i in missing], days)
+        for i, d in zip(missing, fresh):
+            out[i] = d
+            path = _weather_cache_file(kind, *cells[i], days)
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"_day": today, "data": d}, f)
+                os.replace(tmp, path)
+            except OSError as e:
+                logger.warning("weather cache write failed: %s", e)
+    logger.info("weather %s: %d ячеек, из кэша %d", kind, len(cells), len(cells) - len(missing))
+    return out
+
+
 def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = 14) -> list:
     """История погоды для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
     cells, index = _group_by_cell(lat_lon_pairs)
-    data = _fetch_weather_data_batch_net(cells, days_back)
+    data = _cached_by_cell("archive", cells, days_back, _fetch_weather_data_batch_net)
     return [data[i] for i in index]
 
 
 def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
     """Прогноз для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
     cells, index = _group_by_cell(lat_lon_pairs)
-    data = _fetch_forecast_batch_net(cells, days_ahead)
+    data = _cached_by_cell("forecast", cells, days_ahead, _fetch_forecast_batch_net)
     return [data[i] for i in index]
 
 

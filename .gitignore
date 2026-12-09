@@ -17,3 +17,6 @@ Thumbs.db
 
 # Static OSM/DEM cache
 cache/
+
+# Мои маршруты (не кэш — не удалять)
+data/
