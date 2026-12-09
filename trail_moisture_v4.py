@@ -1702,6 +1702,12 @@ def forecast_trail_drying(results, verbose=True):
     return {
         "num_points": len(all_forecasts),
         "daily_stats": daily_stats,
+        # Статус каждой точки по дням: [(point_dict, {date: status_key}), ...]
+        "per_point": [
+            (f["point"], {d["date"]: get_status(d["moisture"], d["capacity"])[1]
+                          for d in f["forecast"]})
+            for f in all_forecasts
+        ],
         "rideable_date": rideable_date,  # 80% сухо+влажно
         "dry_date": dry_date,             # 80% сухо
     }
