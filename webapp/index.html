@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>CheckRoute</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #111111);
+    --hint: var(--tg-theme-hint-color, #8a8a8e);
+    --sec-bg: var(--tg-theme-secondary-bg-color, #f1f1f4);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --dry: #34D399; --wet: #FBBF24; --mud: #F97316; --swamp: #EF4444;
+    --paved: #8C9199; --nodata: #CCCCCC; --rain: #3EA1F4;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
+  #map { position: fixed; inset: 0; background: #e8e8e4; }
+
+  .topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 1000; display: flex; gap: 10px;
+    align-items: center; padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
+    pointer-events: none; }
+  .topbar > * { pointer-events: auto; }
+  .pill { background: var(--bg); border-radius: 14px; box-shadow: 0 2px 10px rgba(0,0,0,.18); }
+  .iconbtn { width: 42px; height: 42px; border: 0; font-size: 20px; color: var(--text); cursor: pointer; }
+  .title { padding: 7px 14px; min-width: 0; flex: 1; }
+  .title b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title small { color: var(--hint); }
+
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; background: var(--bg);
+    border-radius: 18px 18px 0 0; box-shadow: 0 -4px 20px rgba(0,0,0,.18);
+    padding: 6px 0 calc(10px + env(safe-area-inset-bottom)); max-height: 58vh; display: flex;
+    flex-direction: column; transition: transform .25s ease; }
+  .sheet.collapsed .body { display: none; }
+  .handle { width: 40px; height: 5px; border-radius: 3px; background: var(--hint); opacity: .4;
+    margin: 4px auto 8px; }
+  .grip { cursor: pointer; }
+
+  .days { display: flex; gap: 8px; overflow-x: auto; padding: 0 12px 10px; scrollbar-width: none; }
+  .days::-webkit-scrollbar { display: none; }
+  .day { flex: 0 0 auto; border: 0; border-radius: 12px; padding: 7px 11px; background: var(--sec-bg);
+    color: var(--text); font: inherit; font-size: 14px; cursor: pointer; text-align: center; }
+  .day small { display: block; font-size: 11px; color: var(--hint); }
+  .day.sel { background: var(--accent); color: var(--accent-text); }
+  .day.sel small { color: var(--accent-text); opacity: .8; }
+
+  .verdict { display: flex; align-items: center; gap: 10px; padding: 2px 16px 10px; }
+  .vbadge { padding: 4px 10px; border-radius: 9px; color: #fff; font-weight: 700; font-size: 14px; }
+  .vnote { color: var(--hint); font-size: 13px; }
+  .body { overflow-y: auto; padding: 0 12px; }
+  .st { display: flex; gap: 10px; align-items: center; padding: 9px 6px; border-top: 1px solid var(--sec-bg);
+    cursor: pointer; }
+  .num { flex: 0 0 26px; height: 26px; border-radius: 13px; color: #fff; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; font-size: 14px; }
+  .st small { color: var(--hint); display: block; }
+  .ok { padding: 10px 6px; color: var(--hint); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 10px 6px 4px; color: var(--hint);
+    font-size: 12px; border-top: 1px solid var(--sec-bg); }
+  .legend i { display: inline-block; width: 16px; height: 5px; border-radius: 3px; margin-right: 5px;
+    vertical-align: middle; }
+
+  .list { position: fixed; inset: 0; z-index: 2000; background: var(--bg); overflow-y: auto;
+    padding: calc(14px + env(safe-area-inset-top)) 0 calc(14px + env(safe-area-inset-bottom)); display: none; }
+  .list.open { display: block; }
+  .list h2 { margin: 4px 16px 10px; font-size: 20px; }
+  .item { padding: 11px 16px; border-bottom: 1px solid var(--sec-bg); cursor: pointer; }
+  .item small { color: var(--hint); }
+  .dots { margin-top: 5px; display: flex; gap: 4px; }
+  .dots span { width: 22px; height: 6px; border-radius: 3px; }
+  .empty, .error { padding: 30px 20px; text-align: center; color: var(--hint); }
+
+  .mk { border-radius: 50%; color: #fff; font-weight: 700; display: flex; align-items: center;
+    justify-content: center; border: 2.5px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+  .km { background: #fff; color: #222; border: 2px solid #222; font-size: 11px; font-weight: 700;
+    border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+  .leaflet-popup-content { margin: 10px 12px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="topbar">
+  <button class="pill iconbtn" id="btnList" title="Маршруты">☰</button>
+  <div class="pill title"><b id="routeName">CheckRoute</b><small id="routeMeta"></small></div>
+  <button class="pill iconbtn" id="btnFit" title="Весь маршрут">⤢</button>
+</div>
+
+<div class="sheet" id="sheet">
+  <div class="grip" id="grip"><div class="handle"></div></div>
+  <div class="days" id="days"></div>
+  <div class="verdict" id="verdict"></div>
+  <div class="body" id="body"></div>
+</div>
+
+<div class="list" id="list"><h2>Последние маршруты</h2><div id="items"></div></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+const COLORS = { dry: "#34D399", wet: "#FBBF24", mud: "#F97316", swamp: "#EF4444",
+                 paved: "#8C9199", nodata: "#CCCCCC" };
+const LEVEL_COLORS = { 4: "#34D399", 3: "#FBBF24", 2: "#F97316", 1: "#EF4444", 0: "#3EA1F4" };
+const LEVEL_EMOJI = { 4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧" };
+const STATUS_RU = { dry: "сухо", wet: "влажно", mud: "грязь", swamp: "месиво",
+                    paved: "асфальт", nodata: "нет данных" };
+const SURFACE_RU = { ground: "грунт", dirt: "грунт", earth: "грунт", unpaved: "грунтовка",
+  gravel: "гравий", fine_gravel: "мелкий гравий", compacted: "укатанное", grass: "трава",
+  sand: "песок", mud: "грязь", asphalt: "асфальт", paved: "асфальт", concrete: "бетон",
+  sett: "брусчатка", rock: "камень", error: "нет данных OSM" };
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+async function api(path) {
+  const r = await fetch(path, { headers: { "X-Telegram-Init-Data": tg ? tg.initData : "" } });
+  if (!r.ok) {
+    let msg = r.status;
+    try { msg = (await r.json()).detail || msg; } catch (e) {}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+// ── Карта ────────────────────────────────────────────────────────────────────
+const map = L.map("map", { zoomControl: false, attributionControl: true });
+L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+  subdomains: "abc", maxZoom: 17,
+  attribution: '© <a href="https://www.openstreetmap.org/copyright">OSM</a>, SRTM | © <a href="https://opentopomap.org">OpenTopoMap</a>'
+}).addTo(map);
+map.setView([41.7, 44.8], 9);
+
+let A = null;          // текущий анализ
+let dayIdx = 0;
+let layer = L.layerGroup().addTo(map);
+
+function hav(a, b) {
+  const R = 6371, toR = Math.PI / 180;
+  const dLat = (b[0] - a[0]) * toR, dLon = (b[1] - a[1]) * toR;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * toR) * Math.cos(b[0] * toR) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function sheetPadding() {
+  const sheetH = $("sheet").getBoundingClientRect().height;
+  return { paddingTopLeft: [24, 80], paddingBottomRight: [24, sheetH + 16] };
+}
+
+function fitAll() {
+  if (!A) return;
+  map.fitBounds(L.latLngBounds(A.track.map(t => [t[0], t[1]])), sheetPadding());
+}
+
+function pointAtKm(km) {
+  let best = A.points[0], bd = Infinity;
+  for (const p of A.points) { const d = Math.abs(p.km - km); if (d < bd) { bd = d; best = p; } }
+  return best;
+}
+
+function nearestPoint(latlng) {
+  let best = 0, bd = Infinity;
+  A.points.forEach((p, i) => { const d = hav([p.lat, p.lon], [latlng.lat, latlng.lng]); if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+
+function marker(latlng, html, cls, size, z) {
+  return L.marker(latlng, { interactive: false, zIndexOffset: z || 0,
+    icon: L.divIcon({ className: "", html: `<div class="${cls}" style="width:${size}px;height:${size}px">${html}</div>`,
+                      iconSize: [size, size], iconAnchor: [size / 2, size / 2] }) });
+}
+
+function drawDay() {
+  layer.clearLayers();
+  const day = A.days[dayIdx];
+  const st = (t) => day.statuses[t[2]] || "nodata";
+  const latlngs = A.track.map(t => [t[0], t[1]]);
+
+  L.polyline(latlngs, { color: "#141414", weight: 10, opacity: .85, interactive: false }).addTo(layer);
+
+  // Участки одного статуса — одной линией
+  let i = 0;
+  while (i < A.track.length - 1) {
+    const s = st(A.track[i]);
+    let j = i;
+    while (j + 1 < A.track.length && st(A.track[j + 1]) === s) j++;
+    const end = Math.min(j + 1, A.track.length - 1);
+    L.polyline(latlngs.slice(i, end + 1), { color: COLORS[s] || COLORS.nodata, weight: 6,
+      dashArray: s === "nodata" ? "8 6" : null, lineCap: "round" }).addTo(layer);
+    i = end > i ? end : i + 1;
+  }
+  // Широкая невидимая линия поверх — чтобы было легко попасть пальцем
+  L.polyline(latlngs, { color: "#000", opacity: 0, weight: 28 })
+    .on("click", (e) => showPoint(e.latlng)).addTo(layer);
+
+  // Километры
+  const total = A.length_km;
+  const step = total <= 40 ? 5 : total <= 120 ? 10 : 20;
+  for (let km = step; km < total; km += step) {
+    const p = pointAtKm(km);
+    marker([p.lat, p.lon], km, "km", 24).addTo(layer);
+  }
+  // Худшие участки
+  day.stretches.forEach((s, n) => {
+    const p = pointAtKm((s.start_km + s.end_km) / 2);
+    marker([p.lat, p.lon], n + 1, "mk", 30, 1000)
+      .setIcon(L.divIcon({ className: "", iconSize: [30, 30], iconAnchor: [15, 15],
+        html: `<div class="mk" style="width:30px;height:30px;background:${COLORS[s.worst]}">${n + 1}</div>` }))
+      .addTo(layer);
+  });
+  // Старт / финиш
+  const first = A.track[0], last = A.track[A.track.length - 1];
+  const dark = "background:#1a1a1a";
+  if (hav(first, last) < 1) {
+    L.marker([first[0], first[1]], { interactive: false, zIndexOffset: 900, icon: L.divIcon({ className: "",
+      iconSize: [34, 34], iconAnchor: [17, 17], html: `<div class="mk" style="width:34px;height:34px;font-size:11px;${dark}">S/F</div>` }) }).addTo(layer);
+  } else {
+    for (const [t, lbl] of [[first, "S"], [last, "F"]]) {
+      L.marker([t[0], t[1]], { interactive: false, zIndexOffset: 900, icon: L.divIcon({ className: "",
+        iconSize: [28, 28], iconAnchor: [14, 14], html: `<div class="mk" style="width:28px;height:28px;${dark}">${lbl}</div>` }) }).addTo(layer);
+    }
+  }
+  renderSheet();
+}
+
+function showPoint(latlng) {
+  const i = nearestPoint(latlng);
+  const p = A.points[i], day = A.days[dayIdx], s = day.statuses[i] || "nodata";
+  const bits = [`<b>км ${p.km.toFixed(1)}</b> · <span style="color:${COLORS[s]};font-weight:700">${STATUS_RU[s]}</span>`];
+  const meta = [SURFACE_RU[p.surface] || p.surface];
+  if (p.forest) meta.push("лес");
+  if (p.slope >= 3) meta.push(`уклон ${p.slope}°`);
+  bits.push(`<span style="color:var(--hint)">${esc(meta.join(" · "))}</span>`);
+  if (dayIdx === 0 && p.moisture_pct != null) bits.push(`влажность слоя ${p.moisture_pct}%`);
+  L.popup({ closeButton: false }).setLatLng([p.lat, p.lon]).setContent(bits.join("<br>")).openOn(map);
+}
+
+function zoomToStretch(s) {
+  const pts = A.points.filter(p => s.spans.some(([a, b]) => p.km >= a && p.km <= b));
+  if (!pts.length) return;
+  map.fitBounds(L.latLngBounds(pts.map(p => [p.lat, p.lon])), { ...sheetPadding(), maxZoom: 15 });
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+}
+
+// ── Нижняя панель ────────────────────────────────────────────────────────────
+function renderSheet() {
+  const day = A.days[dayIdx];
+  $("days").innerHTML = A.days.map((d, i) => {
+    const [main, date] = d.label.includes(" ") ? d.label.split(" ") : [d.label, ""];
+    return `<button class="day${i === dayIdx ? " sel" : ""}" data-i="${i}">${LEVEL_EMOJI[d.level] || ""} ${esc(main[0].toUpperCase() + main.slice(1))}<small>${esc(date || d.date.slice(8, 10) + "." + d.date.slice(5, 7))}</small></button>`;
+  }).join("");
+  const sel = $("days").querySelector(".sel");
+  if (sel) sel.scrollIntoView({ inline: "center", block: "nearest" });
+
+  let note = "";
+  if (day.level === 0 && day.rain_mm) note = `дождь ~${Math.round(day.rain_mm)} мм`;
+  $("verdict").innerHTML = `<span class="vbadge" style="background:${LEVEL_COLORS[day.level]}">${esc(day.verdict)}</span>` +
+    `<span class="vnote">${note}</span>`;
+
+  const names = { mud: "грязь", swamp: "месиво" };
+  let html = day.stretches.length ? day.stretches.map((s, n) => {
+    const spans = s.spans.map(([a, b]) => `км ${a.toFixed(1)}–${b.toFixed(1)}`).join(", ");
+    const back = s.spans.length > 1 ? " · туда и обратно" : "";
+    return `<div class="st" data-n="${n}"><div class="num" style="background:${COLORS[s.worst]}">${n + 1}</div>
+      <div><b>${s.length_km.toFixed(1)} км — ${names[s.worst]}</b><small>${spans}${back}</small></div></div>`;
+  }).join("") : `<div class="ok">✅ Сплошных грязных участков длиннее 0.5 км нет</div>`;
+  html += `<div class="legend">${["dry", "wet", "mud", "swamp", "paved"].map(k =>
+    `<span><i style="background:${COLORS[k]}"></i>${STATUS_RU[k]}</span>`).join("")}</div>`;
+  $("body").innerHTML = html;
+}
+
+$("days").addEventListener("click", (e) => {
+  const b = e.target.closest(".day");
+  if (!b) return;
+  dayIdx = +b.dataset.i;
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  map.closePopup();
+  drawDay();
+});
+$("body").addEventListener("click", (e) => {
+  const row = e.target.closest(".st");
+  if (row) zoomToStretch(A.days[dayIdx].stretches[+row.dataset.n]);
+});
+$("grip").addEventListener("click", () => $("sheet").classList.toggle("collapsed"));
+$("btnFit").addEventListener("click", fitAll);
+
+// ── Список маршрутов ─────────────────────────────────────────────────────────
+function closeList() {
+  $("list").classList.remove("open");
+  if (tg) tg.BackButton.hide();
+}
+
+async function openList() {
+  $("list").classList.add("open");
+  if (tg) tg.BackButton.show();
+  $("items").innerHTML = `<div class="empty">Загружаю…</div>`;
+  try {
+    const { items } = await api("/api/analyses");
+    if (!items.length) {
+      $("items").innerHTML = `<div class="empty">Пока пусто. Пришли боту GPX-файл.</div>`;
+      return;
+    }
+    $("items").innerHTML = items.map(it => {
+      const when = new Date(it.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const dots = it.days.map(d => `<span title="${esc(d.label)}" style="background:${LEVEL_COLORS[d.level]}"></span>`).join("");
+      return `<div class="item" data-id="${esc(it.id)}"><b>${esc(it.route_name)}</b><br>
+        <small>${it.length_km.toFixed(1)} км · ${when}</small><div class="dots">${dots}</div></div>`;
+    }).join("");
+  } catch (e) {
+    $("items").innerHTML = `<div class="error">Не удалось загрузить: ${esc(e.message)}</div>`;
+  }
+}
+
+$("items").addEventListener("click", (e) => {
+  const it = e.target.closest(".item");
+  if (!it) return;
+  closeList();
+  loadAnalysis(it.dataset.id, 0);
+});
+$("btnList").addEventListener("click", openList);
+if (tg) tg.BackButton.onClick(closeList);
+
+// ── Загрузка ─────────────────────────────────────────────────────────────────
+async function loadAnalysis(id, day) {
+  try {
+    A = await api(`/api/analyses/${encodeURIComponent(id)}`);
+  } catch (e) {
+    $("routeName").textContent = "Ошибка";
+    $("routeMeta").textContent = e.message;
+    return;
+  }
+  dayIdx = Math.min(Math.max(0, day || 0), A.days.length - 1);
+  const when = new Date(A.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  $("routeName").textContent = A.route_name;
+  $("routeMeta").textContent = `${A.length_km.toFixed(1)} км · анализ ${when}`;
+  drawDay();
+  fitAll();
+}
+
+(async function init() {
+  const id = params.get("a");
+  if (id) {
+    loadAnalysis(id, +(params.get("d") || 0));
+  } else {
+    try {
+      const { items } = await api("/api/analyses");
+      if (items.length) loadAnalysis(items[0].id, 0); else openList();
+    } catch (e) {
+      $("routeName").textContent = "Ошибка";
+      $("routeMeta").textContent = e.message;
+    }
+  }
+})();
+</script>
+</body>
+</html>

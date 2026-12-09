@@ -1,0 +1,171 @@
+"""
+Хранилище результатов анализа маршрутов на диске (cache/analyses/<id>.json).
+
+Пишет бот после анализа GPX, читают бот (кнопки дней под картой) и API для
+Mini App. JSON самодостаточен: по нему можно заново нарисовать карту на любой
+день без пересчёта модели и без обращений к погодным API.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import uuid
+from datetime import datetime
+from typing import List, Optional
+
+from route_map import MapDay, RouteMapData, bad_stretches, nearest_point_index
+
+logger = logging.getLogger(__name__)
+
+STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "analyses")
+MAX_STORED = int(os.getenv("MAX_STORED_ANALYSES", "200"))
+TRACK_MIN_STEP_KM = 0.015   # прореживание трека: точки не чаще ~15 м
+
+VERDICT_LABELS = {0: "ДОЖДЬ", 1: "НЕЛЬЗЯ", 2: "СКОРЕЕ НЕЛЬЗЯ", 3: "СКОРЕЕ МОЖНО", 4: "МОЖНО"}
+
+
+def _thin_track(track, cum):
+    """Оставляем точки не чаще TRACK_MIN_STEP_KM (первую и последнюю — всегда)."""
+    keep = [0]
+    for i in range(1, len(track) - 1):
+        if cum[i] - cum[keep[-1]] >= TRACK_MIN_STEP_KM:
+            keep.append(i)
+    if len(track) > 1:
+        keep.append(len(track) - 1)
+    return keep
+
+
+def _stretch_json(st) -> dict:
+    parts = sorted([st] + st.repeats, key=lambda p: p.start_km)
+    return {
+        "start_km": round(st.start_km, 2),
+        "end_km": round(st.end_km, 2),
+        "length_km": round(st.length_km, 2),
+        "worst": st.worst,
+        "spans": [[round(p.start_km, 2), round(p.end_km, 2)] for p in parts],
+    }
+
+
+def build_payload(route_name: str, card_data) -> dict:
+    """JSON-представление анализа из RouteCardData (с заполненным map_data)."""
+    md: RouteMapData = card_data.map_data
+    cum, idx = nearest_point_index(md.track, md.points)
+    keep = _thin_track(md.track, cum)
+    track = [[round(md.track[i][0], 6), round(md.track[i][1], 6), idx[i]] for i in keep]
+
+    # Координата каждой контрольной точки — ближайшая по дистанции точка трека
+    point_coords = []
+    k = 0
+    for d, _ in md.points:
+        while k + 1 < len(cum) and abs(cum[k + 1] - d) <= abs(cum[k] - d):
+            k += 1
+        point_coords.append(md.track[k])
+
+    points = []
+    for n, ((d, _), (lat, lon)) in enumerate(zip(md.points, point_coords)):
+        info = md.info[n] if n < len(md.info) else {}
+        points.append({"km": round(d, 2), "lat": round(lat, 6), "lon": round(lon, 6), **info})
+
+    days = []
+    for day in md.days:
+        stretches = bad_stretches(md.for_day(day))
+        days.append({
+            "date": day.date,
+            "label": day.label,
+            "level": day.level,
+            "verdict": VERDICT_LABELS.get(day.level, ""),
+            "rain_mm": round(day.rain_mm, 1),
+            "statuses": day.statuses,
+            "stretches": [_stretch_json(st) for st in stretches],
+        })
+
+    return {
+        "route_name": route_name,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "length_km": card_data.length_km,
+        "step_km": md.step_km,
+        "condition_index": card_data.condition_index,
+        "pct": [round(card_data.dry_pct), round(card_data.wet_pct),
+                round(card_data.mud_pct), round(card_data.swamp_pct)],
+        "track": track,
+        "points": points,
+        "days": days,
+    }
+
+
+def save(payload: dict) -> str:
+    aid = uuid.uuid4().hex[:12]
+    payload = {"id": aid, **payload}
+    os.makedirs(STORE_DIR, exist_ok=True)
+    path = os.path.join(STORE_DIR, f"{aid}.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+    os.replace(path + ".tmp", path)
+    _prune()
+    return aid
+
+
+def _valid_id(aid: str) -> bool:
+    return 0 < len(aid) <= 32 and all(c in "0123456789abcdef" for c in aid)
+
+
+def load(aid: str) -> Optional[dict]:
+    if not _valid_id(aid):
+        return None
+    try:
+        with open(os.path.join(STORE_DIR, f"{aid}.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _files_newest_first() -> List[str]:
+    try:
+        names = [n for n in os.listdir(STORE_DIR) if n.endswith(".json")]
+    except OSError:
+        return []
+    paths = [os.path.join(STORE_DIR, n) for n in names]
+    return sorted(paths, key=os.path.getmtime, reverse=True)
+
+
+def _prune() -> None:
+    for path in _files_newest_first()[MAX_STORED:]:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def list_recent(limit: int = 30) -> List[dict]:
+    """Краткая сводка последних анализов для списка в Mini App."""
+    out = []
+    for path in _files_newest_first()[:limit]:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                p = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        out.append({
+            "id": p["id"],
+            "route_name": p["route_name"],
+            "created_at": p["created_at"],
+            "length_km": p["length_km"],
+            "days": [{"label": d["label"], "level": d["level"]} for d in p["days"]],
+        })
+    return out
+
+
+def map_data_from_payload(p: dict) -> RouteMapData:
+    """Обратно в RouteMapData — чтобы бот мог перерисовать PNG-карту на любой день."""
+    days = [MapDay(date=d["date"], label=d["label"], level=d["level"],
+                   statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0)) for d in p["days"]]
+    today = days[0].statuses if days else []
+    return RouteMapData(
+        track=[(t[0], t[1]) for t in p["track"]],
+        points=[(pt["km"], today[n] if n < len(today) else "nodata")
+                for n, pt in enumerate(p["points"])],
+        step_km=p["step_km"],
+        days=days,
+    )
+
