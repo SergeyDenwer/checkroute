@@ -500,6 +500,19 @@ def _overpass_post(query: str, timeout: int) -> requests.Response:
         try:
             resp = requests.post(url, data={"data": query}, timeout=timeout,
                                  headers=_OVERPASS_HEADERS)
+            if resp.status_code == 200:
+                # Некоторые зеркала при поломке отдают 200 с HTML-страницей ошибки
+                # вместо JSON — считаем это отказом сервера и идём к следующему.
+                try:
+                    resp.json()
+                    return resp
+                except ValueError:
+                    m = re.search(r"Error</strong>:\s*([^<]+)", resp.text)
+                    reason = m.group(1).strip() if m else resp.text[:150]
+                    last_exc = ValueError(f"Overpass {url} вернул не JSON: {reason}")
+                    logger.warning("Overpass %s вернул 200, но не JSON (%s), пробуем следующий",
+                                   url, reason)
+                    continue
             if resp.status_code not in _OVERPASS_RETRY_CODES:
                 return resp
             last_resp = resp
@@ -544,7 +557,7 @@ def fetch_surface_types_batch(lat_lon_pairs: list) -> list:
                 return ["error"] * len(lat_lon_pairs)
             continue
 
-        if resp.status_code in (503, 504):
+        if resp.status_code in (502, 503, 504):
             wait = 5 * (attempt + 1)
             logger.warning("fetch_surface_types_batch HTTP %s, retry in %ds", resp.status_code, wait)
             time.sleep(wait)
@@ -754,7 +767,7 @@ def fetch_surface_type(lat: float, lon: float) -> str:
                 return "error"
             continue  # повтор с тем же слотом
 
-        if resp.status_code in (503, 504):
+        if resp.status_code in (502, 503, 504):
             # Сервер перегружен — короткая пауза и повтор
             wait = 5 * (attempt + 1)
             logger.warning("surface_type OSM HTTP %s at (%.5f, %.5f), retry in %ds (attempt %d/3)",
@@ -963,7 +976,7 @@ out body geom;"""
             if not _overpass_wait_for_slot(timeout=120):
                 return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
             continue
-        if resp.status_code in (503, 504):
+        if resp.status_code in (502, 503, 504):
             delay = min(5 * (attempt + 1), 60)
             logger.warning("fetch_surface_and_forest_batch HTTP %s, retry in %ds", resp.status_code, delay)
             time.sleep(delay)
@@ -1062,7 +1075,7 @@ out body geom;"""
             if not _overpass_wait_for_slot(timeout=90):
                 return [False] * len(lat_lon_pairs)
             continue
-        if resp.status_code in (503, 504):
+        if resp.status_code in (502, 503, 504):
             delay = min(5 * (attempt + 1), 60)
             logger.warning("fetch_forest_flags_batch HTTP %s, retry in %ds", resp.status_code, delay)
             time.sleep(delay)
