@@ -10,11 +10,9 @@ CheckRoute — Telegram бот для проверки состояния мар
 """
 
 import asyncio
-import json
 import os
 import logging
 import tempfile
-import time
 from datetime import datetime, timedelta
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                       MenuButtonWebApp, WebAppInfo)
@@ -23,11 +21,11 @@ from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQu
 from route_card import (
     RouteCardRenderer, RouteCardData, ForecastRow,
     compute_condition_index, verdict_from_ci,
-    BatchCardRenderer, BatchCardData, BatchRouteRow,
 )
 
 from route_map import RouteMapData, MapDay, render_route_map, bad_stretches
 import analysis_store
+import route_library
 
 # Импортируем логику из v4
 from trail_moisture_v4 import (
@@ -66,7 +64,9 @@ logger = logging.getLogger(__name__)
 # httpx на INFO пишет каждый запрос с полным URL, а в URL Telegram API — токен бота
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-ROUTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes")
+# Сводка /batch: анализ маршрута свежее этого берём готовым, не пересчитываем
+BATCH_REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "120"))
+BATCH_PARALLEL = int(os.getenv("BATCH_PARALLEL", "3"))
 
 VERDICT_LABELS = {
     0: "ДОЖДЬ",
@@ -89,7 +89,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>Как использовать:</b>\n"
         "Просто отправь GPX файл\n\n"
         "<b>Команды:</b>\n"
-        "/batch — сводка по всем маршрутам\n"
+        "/batch — сводка по моим маршрутам\n"
         "/help — справка",
         parse_mode='HTML'
     )
@@ -101,8 +101,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🛤 <b>CheckRoute — Справка</b>\n\n"
         "<b>Как использовать:</b>\n"
         "Отправь GPX файл → получи отчёт\n"
-        "/batch — сводка по всем маршрутам "
-        "(сейчас · завтра · суббота)\n\n"
+        "⭐ под картой — добавить маршрут в «мои маршруты»\n"
+        "/batch — куда ехать: мои маршруты на выбранный день\n\n"
         "<b>Статусы трека:</b>\n"
         "☀️ СУХО — отлично\n"
         "🟠 ВЛАЖНО — скользко\n"
@@ -133,6 +133,9 @@ def _days_keyboard(aid: str, days: list, selected: int) -> InlineKeyboardMarkup:
             text = f"· {text} ·"
         buttons.append(InlineKeyboardButton(text, callback_data=f"d:{aid}:{i}"))
     rows = [buttons[:4], buttons[4:]] if len(buttons) > 4 else [buttons]
+    # «В мои маршруты» — для присланного GPX, которого ещё нет в списке
+    if route_library.upload_path(aid) and route_library.find_by_aid(aid) is None:
+        rows.append([InlineKeyboardButton("⭐ В мои маршруты", callback_data=f"f:{aid}")])
     if WEBAPP_URL:
         rows.append([InlineKeyboardButton(
             "🗺 Интерактивная карта", web_app=WebAppInfo(url=f"{WEBAPP_URL}/?a={aid}&d={selected}"))])
@@ -208,7 +211,7 @@ def _render_day_map(map_data: RouteMapData, day_idx: int, route_name: str = ""):
     return png, _summary_caption(map_data, day_idx, route_name)
 
 
-async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
+async def send_route_result(reply_to, status_msg, card_data: RouteCardData, gpx_path: str = None):
     """Карта трека с короткой сводкой и кнопками дней.
     Если карта не получилась — карточка, как раньше."""
     map_data = card_data.map_data
@@ -221,6 +224,8 @@ async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
         try:
             map_png, caption = await asyncio.to_thread(_render_day_map, map_data, 0, card_data.route_name)
             aid = analysis_store.save(analysis_store.build_payload(card_data.route_name, card_data))
+            if gpx_path:
+                route_library.keep_upload(aid, gpx_path)
             keyboard = _days_keyboard(aid, map_data.days, 0)
         except Exception as e:
             logger.warning("Route map failed: %s", e)
@@ -291,7 +296,7 @@ async def handle_gpx(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if error:
             await status_msg.edit_text(error, parse_mode='HTML')
         else:
-            await send_route_result(message, status_msg, card_data)
+            await send_route_result(message, status_msg, card_data, gpx_path)
 
     except Exception as e:
         logger.error(f"Error processing GPX: {e}")
@@ -592,349 +597,198 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     return card_data, None
 
 
-async def analyze_route_for_batch(gpx_path, tomorrow, saturday, sunday, on_progress=None):
-    """Анализ одного маршрута для сводки. Возвращает dict или None.
-    on_progress(done, total, dist_km, surface, status_label) вызывается после каждой точки.
-    """
-    points = parse_gpx(gpx_path)
-    if not points:
-        return None
+class _QuietMsg:
+    """Заглушка статус-сообщения: анализ маршрута в /batch без спама правками."""
+    async def edit_text(self, *a, **k):
+        pass
 
-    total_distance = sum(
-        haversine_distance(points[i-1][0], points[i-1][1], points[i][0], points[i][1])
-        for i in range(1, len(points))
-    )
-    sampled = sample_points_by_distance(points, adaptive_sample_km(total_distance))
-    total = len(sampled)
 
-    # Уклон из профиля высот GPX (ноль API-запросов)
-    slope_degs = compute_slopes_for_sampled(points, sampled)
+def _fresh(route: dict) -> bool:
+    if not route.get("last_aid") or not route.get("analyzed_at"):
+        return False
+    age = datetime.now() - datetime.fromisoformat(route["analyzed_at"])
+    if age.total_seconds() > BATCH_REUSE_MIN * 60:
+        return False
+    p = analysis_store.load(route["last_aid"])
+    return bool(p) and p["days"][0]["date"] == datetime.now().date().isoformat()
 
-    # Текущее состояние по каждой точке — батч-вызовы вместо N*2
-    lat_lon_pairs = [(lat, lon) for lat, lon, elev, dist_km in sampled]
 
-    surfaces, forest_flags = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
-    aspect_degs            = await asyncio.to_thread(fetch_aspect_batch,             lat_lon_pairs)
-    clay_pcts              = await asyncio.to_thread(fetch_clay_batch,               lat_lon_pairs)
+async def _analyze_library_route(route: dict) -> str:
+    """Посчитать маршрут из списка, сохранить анализ. Возвращает id анализа.
+    WeatherLimitError пробрасывается."""
+    card, err = None, None
+    try:
+        card, err = await _analyze_gpx(route_library.gpx_path(route["id"]), _QuietMsg(), route["name"])
+    except WeatherLimitError:
+        raise
+    if err or card is None or card.map_data is None:
+        raise RuntimeError(err or "нет данных")
+    aid = analysis_store.save(analysis_store.build_payload(route["name"], card))
+    route_library.set_analysis(route["id"], aid)
+    return aid
 
-    unpaved_indices = [
-        i for i, s in enumerate(surfaces)
-        if s not in PAVED_SURFACES and s != "error"
-    ]
-    unpaved_pairs = [lat_lon_pairs[i] for i in unpaved_indices]
 
-    weather_by_index: dict = {}
-    rain_now = False
-    if unpaved_pairs:
-        try:
-            weather_batch = await asyncio.to_thread(
-                fetch_weather_data_batch, unpaved_pairs, HISTORY_DAYS
-            )
-            for list_pos, orig_idx in enumerate(unpaved_indices):
-                weather_by_index[orig_idx] = weather_batch[list_pos]
-        except WeatherLimitError:
-            raise
-        except Exception as e:
-            logger.warning("batch weather error for route %s: %s", gpx_path, e)
-        try:
-            rain_now, _ = await asyncio.to_thread(
-                check_current_rain_batch, unpaved_pairs
-            )
-        except WeatherLimitError:
-            raise
-        except Exception as e:
-            logger.warning("batch rain check error for route %s: %s", gpx_path, e)
+def _batch_dates() -> list:
+    today = datetime.now().date()
+    return [(today + timedelta(days=i)).isoformat() for i in range(7)]
 
-    results = []
-    for idx, (lat, lon, elev, dist_km) in enumerate(sampled):
-        surface   = surfaces[idx]
-        is_forest = forest_flags[idx] if idx < len(forest_flags) else False
-        slope_deg = slope_degs[idx]   if idx < len(slope_degs)   else 0.0
-        _dem      = aspect_degs[idx]  if idx < len(aspect_degs)  else None
-        aspect_deg, terrain_slope_deg = _dem if _dem is not None else (None, None)
-        status_label = None
-        try:
-            if surface == "error":
-                if on_progress:
-                    await on_progress(idx + 1, total, dist_km, "error", None)
-                continue
-            if surface in PAVED_SURFACES:
-                if on_progress:
-                    await on_progress(idx + 1, total, dist_km, surface, None)
-                continue
 
-            weather = weather_by_index.get(idx)
-            if weather is None:
-                if on_progress:
-                    await on_progress(idx + 1, total, dist_km, surface, None)
-                continue
+def _batch_view(date: str):
+    """Текст сводки на выбранный день + клавиатура. Только из сохранённых анализов."""
+    today = datetime.now().date()
+    day = datetime.strptime(date, "%Y-%m-%d").date()
+    label = _day_label(day, today)
+    rows = []
+    for r in route_library.list_routes():
+        p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
+        if not p:
+            continue
+        idx = next((i for i, d in enumerate(p["days"]) if d["date"] == date), None)
+        if idx is None:
+            continue
+        rows.append((p["days"][idx]["level"], r, p, idx))
+    rows.sort(key=lambda x: (-x[0], x[1]["name"]))
 
-            point_soil = apply_surface_modifiers(SOIL_PARAMS, surface,
-                                                 is_forest=is_forest,
-                                                 slope_deg=slope_deg,
-                                                 aspect_deg=aspect_deg,
-                                                 terrain_slope_deg=terrain_slope_deg,
-                                                 clay_pct=clay_pcts[idx] if idx < len(clay_pcts) else None)
-            state = simulate_moisture(weather, point_soil)
-            status_label, status_key = state["status_label"], state["status_key"]
-            logger.info(
-                "batch point km=%.1f surface=%s forest=%s slope=%.1f° aspect=%s "
-                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% "
-                "moisture=%.2f capacity=%.2f idx=%.2f frost=%s snow_cover=%.1f → %s",
-                dist_km, surface, is_forest, slope_deg,
-                f"{aspect_deg:.0f}°" if aspect_deg is not None else "flat",
-                point_soil["capacity"], point_soil["desorptivity"],
-                point_soil["eto_factor"], point_soil["degree_day_factor"], point_soil["clay_pct"],
-                state["moisture"], state["capacity"], state["index"], state["phase"],
-                state["snow_cover"],
-                status_key,
-            )
-            results.append({
-                "lat": lat, "lon": lon, "elevation": elev,
-                "distance_km": dist_km,
-                "moisture":    state["moisture"],
-                "capacity":    state["capacity"],
-                "wet_index":   state["wet_index"],
-                "snow_cover":  state["snow_cover"],
-                "stage2_days": state["stage2_days"],
-                "last_date":   state["last_date"],
-                "frost":       state["frost"],
-                "index":       state["index"],
-                "phase":       state["phase"],
-                "index_history": state["index_history"],
-                "clay_pct":    point_soil["clay_pct"] if point_soil["clay_known"] else None,
-                "soil_params": point_soil,
-                "is_forest":   is_forest,
-                "slope_deg":   slope_deg,
-                "aspect_deg":  aspect_deg,
-                "surface": surface,
-                "status_label": status_label,
-                "status_key": status_key,
-            })
-        except Exception:
-            pass
-        if on_progress:
-            await on_progress(idx + 1, total, dist_km, surface, status_label)
+    head = f"🗓 {label.capitalize()} — куда ехать" if rows else f"🗓 {label.capitalize()}: нет данных"
+    lines = [head, ""]
+    for level, r, _, _ in rows:
+        lines.append(f"{VERDICT_EMOJI.get(level, '❔')} {r['name']} — {VERDICT_SHORT[level]}")
 
-    if not results:
-        return None
-
-    # Агрегация текущего состояния
-    agg = aggregate_status(results)
-    today_dry   = agg.get("dry",   {}).get("percent", 0)
-    today_wet   = agg.get("wet",   {}).get("percent", 0)
-    today_mud   = agg.get("mud",   {}).get("percent", 0)
-    today_swamp = agg.get("swamp", {}).get("percent", 0)
-    today_ci = compute_condition_index(today_dry, today_wet, today_mud, today_swamp)
-    _, today_level = verdict_from_ci(today_ci)
-    if rain_now:
-        today_level = 0
-
-    # Прогноз — берём меньше точек чтобы не долбить API
-    tomorrow_ci    = today_ci
-    tomorrow_level = today_level
-    saturday_ci    = today_ci
-    saturday_level = today_level
-    sunday_ci      = today_ci
-    sunday_level   = today_level
-    forecast_info = forecast_trail_drying(results, verbose=False)
-    if forecast_info and forecast_info.get("daily_stats"):
-        for ds in forecast_info["daily_stats"]:
-            ds_date = datetime.strptime(ds["date"], "%Y-%m-%d").date()
-            if ds.get("avg_rain", 0) >= RAIN_DAY_MM:
-                ds_ci = None
-                ds_level = 0
-            else:
-                ds_ci = compute_condition_index(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
-                _, ds_level = verdict_from_ci(ds_ci)
-            if ds_date == tomorrow:
-                tomorrow_ci    = ds_ci if ds_ci is not None else 0
-                tomorrow_level = ds_level
-            if ds_date == saturday:
-                saturday_ci    = ds_ci if ds_ci is not None else 0
-                saturday_level = ds_level
-            if ds_date == sunday:
-                sunday_ci      = ds_ci if ds_ci is not None else 0
-                sunday_level   = ds_level
-
-    return {
-        "today_ci": today_ci,
-        "today_level": today_level,
-        "tomorrow_ci": tomorrow_ci,
-        "tomorrow_level": tomorrow_level,
-        "saturday_ci": saturday_ci,
-        "saturday_level": saturday_level,
-        "sunday_ci": sunday_ci,
-        "sunday_level": sunday_level,
-    }
+    kb = []
+    chips = []
+    for d in _batch_dates():
+        dd = datetime.strptime(d, "%Y-%m-%d").date()
+        lbl = _day_label(dd, today)
+        short = lbl if lbl in ("сегодня", "завтра") else lbl.split(" ")[0]
+        chips.append(InlineKeyboardButton(f"· {short} ·" if d == date else short, callback_data=f"b:{d}"))
+    kb += [chips[:4], chips[4:]]
+    for level, r, p, idx in rows:
+        row = [InlineKeyboardButton(f"{VERDICT_EMOJI.get(level, '❔')} {r['name'][:28]}",
+                                    callback_data=f"o:{r['last_aid']}:{idx}")]
+        if r.get("komoot"):
+            row.append(InlineKeyboardButton("🌐", url=r["komoot"]))
+        kb.append(row)
+    if WEBAPP_URL:
+        kb.append([InlineKeyboardButton("📊 Таблица по дням", web_app=WebAppInfo(url=f"{WEBAPP_URL}/?view=routes"))])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
 
 
 async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Команда /batch — сводка по всем маршрутам из папки routes/"""
-    if not os.path.isdir(ROUTES_DIR):
-        await update.message.reply_text("❌ Папка routes/ не найдена")
+    """/batch — сводка по «моим маршрутам» с выбором дня."""
+    routes = route_library.list_routes()
+    if not routes:
+        await update.message.reply_text(
+            "Список маршрутов пуст. Пришли GPX и нажми «⭐ В мои маршруты» под картой.")
         return
 
-    gpx_files = sorted(f for f in os.listdir(ROUTES_DIR) if f.lower().endswith('.gpx'))
-    if not gpx_files:
-        await update.message.reply_text("❌ В папке routes/ нет GPX файлов")
-        return
-
-    # Целевые даты
-    today = datetime.now().date()
-    tomorrow = today + timedelta(days=1)
-    days_to_sat = (5 - today.weekday()) % 7
-    # Если суббота <= завтра — берём следующую, чтобы все колонки были разными
-    saturday = today + timedelta(days=days_to_sat if days_to_sat > 1 else days_to_sat + 7)
-    sunday   = saturday + timedelta(days=1)
-
+    stale = [r for r in routes if not _fresh(r)]
     status_msg = await update.message.reply_text(
-        f"📊 Анализирую {len(gpx_files)} маршрутов...\n"
-        f"Это займёт несколько минут ☕"
-    )
+        f"📊 Считаю {len(stale)} из {len(routes)} маршрутов..." if stale
+        else "📊 Все маршруты посчитаны недавно — собираю сводку")
 
-    route_results = []
-    done_lines: list[str] = []
-    total_files = len(gpx_files)
+    done, failed = [0], []
     limit_error = None
+    sem = asyncio.Semaphore(BATCH_PARALLEL)
 
-    for file_idx, gpx_file in enumerate(gpx_files):
-        route_name = os.path.splitext(gpx_file)[0].replace('_', ' ')
-        gpx_path = os.path.join(ROUTES_DIR, gpx_file)
-
-        _last_progress_update = [0.0]
-
-        async def on_point_progress(done, total_pts, dist_km, surface, status_label):
-            # Обновляем каждые 10 точек + троттлинг 3 сек
-            if done % 10 != 0 and done < total_pts:
+    async def one(route):
+        nonlocal limit_error
+        async with sem:
+            if limit_error:
                 return
-            now = time.monotonic()
-            if done < total_pts and now - _last_progress_update[0] < 3.0:
-                return
-            _last_progress_update[0] = now
-            log_tail = "\n".join(done_lines[-5:])
             try:
-                await status_msg.edit_text(
-                    f"📊 Анализирую {file_idx + 1}/{total_files}: {route_name}\n"
-                    f"точки {done}/{total_pts}"
-                    + (("\n\n" + log_tail) if log_tail else "")
-                )
+                await _analyze_library_route(route)
+            except WeatherLimitError as e:
+                limit_error = e
+                return
+            except Exception as e:
+                logger.warning("batch: %s: %r", route["name"], e)
+                failed.append(route["name"])
+            done[0] += 1
+            try:
+                await status_msg.edit_text(f"📊 Посчитано {done[0]} из {len(stale)}: {route['name']}")
             except Exception:
                 pass
 
-        try:
-            result = await analyze_route_for_batch(
-                gpx_path, tomorrow, saturday, sunday, on_progress=on_point_progress
-            )
-            if result:
-                result["name"] = route_name
-                result["gpx_file"] = gpx_file
-                route_results.append(result)
-                verdict_text, _ = verdict_from_ci(result["today_ci"])
-                done_lines.append(f"  {route_name} — {verdict_text}")
-            else:
-                done_lines.append(f"  {route_name} — ⚠️ нет данных")
-        except WeatherLimitError as e:
-            limit_error = e
-            break
-        except Exception as e:
-            logger.error(f"Batch error for {gpx_file}: {e}")
-            done_lines.append(f"  {route_name} — ❌ ошибка")
+    await asyncio.gather(*(one(r) for r in stale))
 
-    if not route_results:
-        await status_msg.edit_text(
-            limit_error.user_message() if limit_error
-            else "❌ Не удалось проанализировать ни одного маршрута"
-        )
-        return
-
-    # Сортируем: лучшие сверху (выше level = лучше, ниже ci = лучше)
-    route_results.sort(key=lambda r: (-r["today_level"], r["today_ci"]))
-
-    sat_label = f"Сб {saturday.strftime('%d.%m')}"
-    sun_label = f"Вс {sunday.strftime('%d.%m')}"
-
-    # Строим данные для картинки
-    batch_data = BatchCardData(
-        date_str   = today.strftime('%d.%m.%Y'),
-        col3_label = sat_label,
-        col4_label = sun_label,
-        routes     = [
-            BatchRouteRow(
-                name           = r["name"],
-                today_ci       = r["today_ci"],
-                today_level    = r["today_level"],
-                tomorrow_ci    = r["tomorrow_ci"],
-                tomorrow_level = r["tomorrow_level"],
-                saturday_ci    = r["saturday_ci"],
-                saturday_level = r["saturday_level"],
-                sunday_ci      = r["sunday_ci"],
-                sunday_level   = r["sunday_level"],
-            )
-            for r in route_results
-        ],
-    )
-    png = BatchCardRenderer().render(batch_data)
-
-    # Inline-кнопки для перехода к детальному анализу маршрута
-    verdict_emoji = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
-
-    # Загружаем Komoot-ссылки если есть
-    komoot_urls: dict = {}
-    routes_json = os.path.join(ROUTES_DIR, "routes.json")
-    if os.path.isfile(routes_json):
-        try:
-            with open(routes_json, encoding="utf-8") as _f:
-                komoot_urls = json.load(_f)
-        except Exception:
-            pass
-
-    # Кнопки: каждый маршрут — отдельная строка [✅ Название] [🌐]
-    kbd_buttons = []
-    for r in route_results:
-        e     = verdict_emoji.get(r["today_level"], "❓")
-        label = f"{e} {r['name'][:22]}"
-        row   = [InlineKeyboardButton(label, callback_data=f"r:{r['gpx_file'][:61]}")]
-        url   = komoot_urls.get(r["gpx_file"], "")
-        if url:
-            row.append(InlineKeyboardButton("🌐", url=url))
-        kbd_buttons.append(row)
-
-    reply_markup = InlineKeyboardMarkup(kbd_buttons)
-
+    text, kb = _batch_view(_batch_dates()[0])
+    notes = []
+    if failed:
+        notes.append("⚠️ Не посчитались: " + ", ".join(failed))
+    if limit_error:
+        notes.append(limit_error.user_message() + "\nПоказываю то, что успел посчитать.")
+    if notes:
+        text += "\n\n" + "\n".join(notes)
     try:
         await status_msg.delete()
     except Exception:
         pass
-    await update.message.reply_photo(photo=png, reply_markup=reply_markup)
-    if limit_error:
-        await update.message.reply_text(
-            f"Проанализировано {len(route_results)} из {total_files} маршрутов.\n"
-            + limit_error.user_message()
-        )
+    await update.message.reply_text(text, reply_markup=kb)
 
 
-async def route_detail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Нажатие на кнопку маршрута из /batch — запускает детальный анализ"""
+async def batch_day_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка дня в сводке — пересортировать по этому дню (без пересчёта)."""
     query = update.callback_query
-    await query.answer()
-
-    gpx_file = query.data[2:]  # убираем префикс "r:"
-    gpx_path = os.path.join(ROUTES_DIR, gpx_file)
-
-    if not os.path.isfile(gpx_path):
-        await query.message.reply_text("❌ Файл маршрута не найден")
+    date = query.data[2:]
+    if date not in _batch_dates():
+        await query.answer("Сводка устарела — запусти /batch", show_alert=True)
         return
+    await query.answer()
+    text, kb = _batch_view(date)
+    try:
+        await query.edit_message_text(text, reply_markup=kb)
+    except Exception as e:
+        logger.debug("batch day edit: %s", e)
 
-    route_name = os.path.splitext(gpx_file)[0].replace('_', ' ')
-    status_msg = await query.message.reply_text(f"🔍 Анализирую {route_name}...")
 
-    card_data, error = await analyze_gpx(gpx_path, status_msg, route_name)
+async def open_route_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Маршрут из сводки — сразу готовая карта на выбранный день."""
+    query = update.callback_query
+    try:
+        _, aid, idx = query.data.split(":")
+        day_idx = int(idx)
+    except ValueError:
+        await query.answer()
+        return
+    payload = analysis_store.load(aid)
+    if payload is None or day_idx >= len(payload["days"]):
+        await query.answer("Анализ не найден — запусти /batch", show_alert=True)
+        return
+    await query.answer()
+    map_data = analysis_store.map_data_from_payload(payload)
+    png, caption = await asyncio.to_thread(_render_day_map, map_data, day_idx, payload["route_name"])
+    await query.message.reply_photo(photo=png, caption=caption,
+                                    reply_markup=_days_keyboard(aid, map_data.days, day_idx))
 
-    if error:
-        await status_msg.edit_text(error, parse_mode='HTML')
-    else:
-        await send_route_result(query.message, status_msg, card_data)
+
+async def favorite_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """⭐ под картой присланного GPX — добавить маршрут в «мои маршруты»."""
+    query = update.callback_query
+    aid = query.data[2:]
+    path = route_library.upload_path(aid)
+    payload = analysis_store.load(aid)
+    if not path or not payload:
+        await query.answer("GPX уже не сохранён — пришли файл ещё раз", show_alert=True)
+        return
+    if route_library.find_by_aid(aid) is None:
+        item = route_library.add(payload["route_name"], path)
+        route_library.set_analysis(item["id"], aid)
+    await query.answer("⭐ Добавлено в мои маршруты")
+    try:
+        map_data = analysis_store.map_data_from_payload(payload)
+        sel = 0
+        for row in query.message.reply_markup.inline_keyboard:
+            for b in row:
+                if b.callback_data and b.callback_data.startswith("d:") and b.text.startswith("·"):
+                    sel = int(b.callback_data.rsplit(":", 1)[1])
+        await query.edit_message_reply_markup(_days_keyboard(aid, map_data.days, sel))
+    except Exception as e:
+        logger.debug("favorite keyboard: %s", e)
+
+
+async def legacy_route_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки старых сводок (до «моих маршрутов»)."""
+    await update.callback_query.answer("Сводка устарела — запусти /batch", show_alert=True)
 
 
 async def _post_init(application: Application) -> None:
@@ -980,7 +834,10 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("batch", batch_command))
     app.add_handler(CommandHandler("app", app_command))
-    app.add_handler(CallbackQueryHandler(route_detail_callback, pattern="^r:"))
+    app.add_handler(CallbackQueryHandler(legacy_route_callback, pattern="^r:"))
+    app.add_handler(CallbackQueryHandler(batch_day_callback, pattern="^b:"))
+    app.add_handler(CallbackQueryHandler(open_route_callback, pattern="^o:"))
+    app.add_handler(CallbackQueryHandler(favorite_callback, pattern="^f:"))
     app.add_handler(CallbackQueryHandler(day_map_callback, pattern="^d:"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_gpx))
     

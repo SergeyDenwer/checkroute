@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 import analysis_store
+import route_library
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -92,6 +93,31 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     return JSONResponse(payload, headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/api/library")
+def library(user: dict = Depends(require_user)):
+    """«Мои маршруты» с вердиктами по дням из последнего анализа."""
+    items = []
+    for r in route_library.list_routes():
+        p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
+        items.append({
+            "id": r["id"],
+            "name": r["name"],
+            "komoot": r.get("komoot", ""),
+            "aid": r.get("last_aid") if p else None,
+            "analyzed_at": r.get("analyzed_at") if p else None,
+            "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
+                     for d in p["days"]] if p else [],
+        })
+    return {"items": items}
+
+
+@app.delete("/api/library/{rid}")
+def library_remove(rid: str, user: dict = Depends(require_user)):
+    if not route_library.remove(rid):
+        raise HTTPException(status_code=404, detail="Маршрут не найден")
+    return {"ok": True}
 
 
 @app.get("/api/health")
