@@ -26,8 +26,7 @@ from route_card import (
     BatchCardRenderer, BatchCardData, BatchRouteRow,
 )
 
-from route_map import (RouteMapData, MapDay, render_route_map, bad_stretches, stretches_caption,
-                       stretch_trend, frost_caption)
+from route_map import RouteMapData, MapDay, render_route_map, bad_stretches
 import analysis_store
 
 # Импортируем логику из v4
@@ -140,31 +139,78 @@ def _days_keyboard(aid: str, days: list, selected: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([r for r in rows if r])
 
 
-def _render_day_map(map_data: RouteMapData, day_idx: int):
-    """PNG карты и подпись на выбранный день."""
+VERDICT_SHORT = {0: "дождь", 1: "нельзя", 2: "скорее нельзя", 3: "скорее можно", 4: "можно"}
+
+
+def _phase_share(day, phase: str) -> float:
+    soil = [i for i, st in enumerate(day.statuses) if st not in ("paved", "nodata")]
+    if not soil or not day.phases:
+        return 0.0
+    return sum(1 for i in soil if i < len(day.phases) and day.phases[i] == phase) / len(soil)
+
+
+def _summary_caption(map_data: RouteMapData, day_idx: int, route_name: str = "") -> str:
+    """Короткая сводка без цифр — детали на карте и в Mini App.
+
+    📍 Арагви
+    🔴 Сегодня нельзя
+    🟢 Можно с пт 11.12
+    🌅 Утром подморожено, к обеду раскиснет
+    """
+    days = map_data.days
+    day = days[day_idx]
+    ok = day.level >= 3
+    lines = []
+    if route_name:
+        lines.append(f"📍 {route_name}")
+    if day_idx == 0 and map_data.rain_now:
+        lines.append("🌧 Сейчас идёт дождь")
+    lines.append(f"{VERDICT_EMOJI.get(day.level, '')} {day.label.capitalize()} {VERDICT_SHORT[day.level]}")
+
+    # Когда станет лучше (или хуже) — первый подходящий день после выбранного
+    later = days[day_idx + 1:]
+    if not ok:
+        good = next((d for d in later if d.level >= 3), None)
+        if good is not None:
+            when = good.label if good.label == "завтра" else f"с {good.label}"
+            lines.append(f"{VERDICT_EMOJI.get(good.level, '')} {VERDICT_SHORT[good.level].capitalize()} {when}")
+        elif later:
+            lines.append(f"До {days[-1].label} не просохнет")
+    else:
+        bad = next((d for d in later if d.level <= 2), None)
+        if bad is not None:
+            what = "дождь" if bad.level == 0 else "снова грязно"
+            lines.append(f"⚠️ С {bad.label} {what}" if bad.label != "завтра" else f"⚠️ Завтра {what}")
+
+    # Мерзлота и снег — только если касаются заметной части грунтовки
+    if _phase_share(day, "frozen_am") >= 0.3:
+        lines.append("🌅 Утром подморожено, к обеду раскиснет")
+    elif _phase_share(day, "frozen") >= 0.3:
+        lines.append("❄️ Подморожено — держит, пока не оттает")
+    if _phase_share(day, "thaw") >= 0.3:
+        lines.append("🫠 Оттаивает — грязь, вода не уходит")
+    if _phase_share(day, "snow") >= 0.1:
+        lines.append("🌨 Местами снег")
+
+    so = map_data.second_opinion
+    if day_idx == 0 and so and not so.get("agree", True):
+        lines.append("🛰 Open-Meteo видит почву иначе — прогноз менее надёжен")
+    return "\n".join(lines)
+
+
+def _render_day_map(map_data: RouteMapData, day_idx: int, route_name: str = ""):
+    """PNG карты и короткая подпись на выбранный день."""
     day = map_data.days[day_idx]
     day_data = map_data.for_day(day)
     stretches = bad_stretches(day_data)
-    title = f"{VERDICT_EMOJI.get(day.level, '')} {day.label.capitalize()} · {VERDICT_LABELS[day.level]}"
     png = render_route_map(day_data, stretches=stretches,
                            title=f"{day.label.capitalize()} · {VERDICT_LABELS[day.level]}")
-    caption = title + "\n"
-    if day.level == 0 and day.rain_mm:
-        caption += f"🌧 В этот день дождь, ~{day.rain_mm:.0f} мм\n"
-    frost = frost_caption(day)
-    if frost:
-        caption += frost + "\n"
-    if day_idx == 0 and map_data.second_opinion:
-        caption += map_data.second_opinion["text"] + "\n"
-    trends = [stretch_trend(map_data, day_idx, st) for st in stretches]
-    caption += stretches_caption(stretches, trends, last_label=map_data.days[-1].label)
-    return png, caption
+    return png, _summary_caption(map_data, day_idx, route_name)
 
 
 async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
-    """Карточка, затем карта трека с кнопками выбора дня.
-    Если карта не получилась, отправляем только карточку."""
-    card_png = RouteCardRenderer().render(card_data)
+    """Карта трека с короткой сводкой и кнопками дней.
+    Если карта не получилась — карточка, как раньше."""
     map_data = card_data.map_data
     map_png = caption = keyboard = None
     if map_data is not None and map_data.days:
@@ -173,7 +219,7 @@ async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
         except Exception:
             pass
         try:
-            map_png, caption = await asyncio.to_thread(_render_day_map, map_data, 0)
+            map_png, caption = await asyncio.to_thread(_render_day_map, map_data, 0, card_data.route_name)
             aid = analysis_store.save(analysis_store.build_payload(card_data.route_name, card_data))
             keyboard = _days_keyboard(aid, map_data.days, 0)
         except Exception as e:
@@ -183,9 +229,10 @@ async def send_route_result(reply_to, status_msg, card_data: RouteCardData):
         await status_msg.delete()
     except Exception:
         pass
-    await reply_to.reply_photo(photo=card_png)
     if map_png:
         await reply_to.reply_photo(photo=map_png, caption=caption, reply_markup=keyboard)
+    else:
+        await reply_to.reply_photo(photo=RouteCardRenderer().render(card_data))
 
 
 async def day_map_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -204,7 +251,8 @@ async def day_map_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     map_data = analysis_store.map_data_from_payload(payload)
     await query.answer(f"Рисую: {map_data.days[day_idx].label}")
     try:
-        png, caption = await asyncio.to_thread(_render_day_map, map_data, day_idx)
+        png, caption = await asyncio.to_thread(_render_day_map, map_data, day_idx,
+                                               payload.get("route_name", ""))
         await query.edit_message_media(
             InputMediaPhoto(png, caption=caption),
             reply_markup=_days_keyboard(aid, map_data.days, day_idx),
@@ -258,7 +306,7 @@ VERDICT_EMOJI = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
 
 
 def _day_level(ds: dict) -> int:
-    """Вердикт на день прогноза: 0 = дождь, 1…4 по индексу состояния."""
+    """Вердикт на день прогноза: 0 = дождь, 1…4 по доле грязи на грунтовке."""
     if ds.get("avg_rain", 0) >= RAIN_DAY_MM:
         return 0
     ci = compute_condition_index(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
@@ -537,6 +585,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
             days=map_days,
             info=point_info,
             second_opinion=second_opinion,
+            rain_now=rain_now,
         ),
     )
 

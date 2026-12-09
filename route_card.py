@@ -66,26 +66,28 @@ def compute_condition_index(
     swamp_pct: float,
 ) -> int:
     """
-    Map status distribution → 0-100 condition index.
-    0 = fully dry and rideable, 100 = total swamp.
+    Доля грязи и месива от длины грунтовки, 0–100 %.
+    Контрольные точки стоят равномерно, асфальт в знаменатель не входит:
+    10 км грязи на 100 км грунтовки — 10 %, 3 км грязи на 3 км — 100 %.
+    «Влажно» не учитываем: пачкается, но едется.
     """
-    raw = wet_pct * 0.40 + mud_pct * 0.75 + swamp_pct * 1.00
-    return min(100, max(0, round(raw)))
+    return min(100, max(0, round(mud_pct + swamp_pct)))
 
 
-# Verdict thresholds. Override via env: CI_CAN_RIDE, CI_PROBABLY_CAN, CI_PROBABLY_CANNOT
+# Пороги вердикта по доле грязи, %. Меняются через env без перезапуска:
+# MUD_CAN_RIDE, MUD_PROBABLY_CAN, MUD_PROBABLY_CANNOT
 def verdict_from_ci(ci: int) -> tuple:
     """
-    CI-based verdict. Returns (emoji_text, level), level 1 (нельзя) … 4 (можно).
-    Thresholds read from env each call so restart-free tuning works.
+    Вердикт по доле грязи. Возвращает (emoji_text, level), level 1 (нельзя) … 4 (можно).
+    Пороги — стартовые, подбираются по реальным поездкам.
     """
-    ci_can      = int(os.getenv("CI_CAN_RIDE",        "25"))
-    ci_prob_can = int(os.getenv("CI_PROBABLY_CAN",    "45"))
-    ci_prob_no  = int(os.getenv("CI_PROBABLY_CANNOT", "65"))
-    if ci <= ci_can:       return "✅ МОЖНО",          4
-    if ci <= ci_prob_can:  return "🟢 СКОРЕЕ МОЖНО",   3
-    if ci <= ci_prob_no:   return "🟠 СКОРЕЕ НЕЛЬЗЯ",  2
-    return                        "🔴 НЕЛЬЗЯ",          1
+    can      = int(os.getenv("MUD_CAN_RIDE",        "10"))
+    prob_can = int(os.getenv("MUD_PROBABLY_CAN",    "25"))
+    prob_no  = int(os.getenv("MUD_PROBABLY_CANNOT", "45"))
+    if ci <= can:       return "✅ МОЖНО",          4
+    if ci <= prob_can:  return "🟢 СКОРЕЕ МОЖНО",   3
+    if ci <= prob_no:   return "🟠 СКОРЕЕ НЕЛЬЗЯ",  2
+    return                     "🔴 НЕЛЬЗЯ",          1
 
 
 # ──────────────────────────────── Renderer ───────────────────────────────────

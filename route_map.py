@@ -77,6 +77,7 @@ class RouteMapData:
     days:    List["MapDay"] = field(default_factory=list)  # сегодня + прогноз
     info:    List[dict] = field(default_factory=list)      # по точкам: покрытие, лес, влажность
     second_opinion: Optional[dict] = None                  # сверка с Open-Meteo (на сегодня)
+    rain_now: bool = False                                 # дождь в момент анализа
 
     def for_day(self, day: "MapDay") -> "RouteMapData":
         """Те же трек и точки, но статусы на выбранный день."""
