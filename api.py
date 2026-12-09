@@ -29,7 +29,9 @@ from fastapi.staticfiles import StaticFiles
 
 import analysis_store
 
-logger = logging.getLogger(__name__)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("checkroute.api")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
@@ -66,8 +68,13 @@ def require_user(x_telegram_init_data: str = Header(default="")) -> dict:
     user = verify_init_data(x_telegram_init_data, BOT_TOKEN)
     if user is None:
         raise HTTPException(status_code=401, detail="Открой карту из Telegram")
-    if ALLOWED_USER_IDS and user.get("id") not in ALLOWED_USER_IDS:
+    uid = user.get("id")
+    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+        logger.warning("Отказ в доступе: user id=%s (@%s)", uid, user.get("username", ""))
         raise HTTPException(status_code=403, detail="Нет доступа")
+    if not ALLOWED_USER_IDS:
+        logger.warning("Доступ без ограничений: user id=%s (@%s) — задай ALLOWED_USER_IDS",
+                       uid, user.get("username", ""))
     return user
 
 
