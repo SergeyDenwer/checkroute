@@ -24,6 +24,7 @@ snapshot is kept separately.
 | `route_result.py` | result structures, verdict from mud share, muddy stretches |
 | `soilgrids.py` | clay fraction from SoilGrids (GeoTIFF) |
 | `route_library.py` | saved routes ("Мои маршруты"), `data/library.json` + GPX |
+| `ride_weather.py` | weather along the ride at arrival time |
 | `analysis_store.py` | stored analyses, `cache/analyses/` |
 
 `data/` holds persistent data (never delete); `cache/` is disposable.
@@ -47,9 +48,10 @@ Every `/api/*` endpoint except login and health requires either
 | POST | `/api/analyze/gpx` multipart `file, name?, save?` | → job |
 | GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
 | GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
+| GET | `/api/analyses/{aid}/ride?date&start?&speed?&rid?` | weather at each point at arrival time (start + km / speed): temperature, precipitation, wind vs direction of travel; defaults from the saved route, then Komoot's planned speed |
 | GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`; `active` / `max_active` |
 | POST | `/api/library` `{aid, name?}` | save an analysed GPX |
-| PATCH | `/api/library/{id}` `{name?, archived?}` | rename / archive (409 when the active list is full) |
+| PATCH | `/api/library/{id}` `{name?, archived?, ride_start?, ride_speed?}` | rename / archive (409 when the active list is full) / ride settings |
 | DELETE | `/api/library/{id}` | delete |
 | POST | `/api/library/refresh` `{route_id?, force?}` | recompute stale active routes (or one route) → job |
 

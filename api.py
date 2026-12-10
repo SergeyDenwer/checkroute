@@ -22,6 +22,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from urllib.parse import parse_qsl
 
@@ -38,6 +39,7 @@ import jobs
 import komoot
 import pipeline
 import push
+import ride_weather
 import route_library
 import sessions
 
@@ -114,6 +116,53 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     return JSONResponse(payload, headers={"Cache-Control": "private, max-age=3600"})
+
+
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _komoot_speed(route: dict):
+    """Planned Komoot speed of a saved route, fetched once and cached in the library."""
+    if not route.get("komoot"):
+        return None
+    if "komoot_speed" not in route:
+        route = route_library.update(route["id"], komoot_speed=komoot.fetch_speed(route["komoot"])) or route
+    return route.get("komoot_speed")
+
+
+@app.get("/api/analyses/{aid}/ride")
+def get_ride(aid: str, date: str, start: str | None = None, speed: float | None = None,
+             rid: str | None = None, user: dict = Depends(require_user)):
+    """Weather at each checkpoint at the time the rider gets there.
+    start / speed default to the saved route settings, then Komoot's planned speed,
+    then 09:00 and 18 km/h. Not cached by the client: the forecast changes hourly."""
+    payload = analysis_store.load(aid)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Анализ не найден")
+    route = route_library.get(rid) if rid else None
+    k_speed = _komoot_speed(route) if route else None
+    start = start or (route or {}).get("ride_start") or ride_weather.DEFAULT_START
+    if not _HHMM.match(start):
+        raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
+    source = "param"
+    if speed is None:
+        if (route or {}).get("ride_speed"):
+            speed, source = route["ride_speed"], "user"
+        elif k_speed:
+            speed, source = k_speed, "komoot"
+        else:
+            speed, source = ride_weather.DEFAULT_SPEED_KMH, "default"
+    if not 3 <= speed <= 60:
+        raise HTTPException(status_code=400, detail="Скорость — от 3 до 60 км/ч")
+    try:
+        datetime.fromisoformat(date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+    try:
+        res = ride_weather.ride_forecast(payload, date, start, float(speed))
+    except pipeline.WeatherLimitError as e:
+        raise HTTPException(status_code=503, detail=e.user_message())
+    return {**res, "speed_source": source, "komoot_speed": k_speed}
 
 
 # ── Login ─────────────────────────────────────────────────────────────────────
@@ -287,11 +336,13 @@ def library_add(body: LibraryAdd, user: dict = Depends(require_user)):
 class LibraryPatch(BaseModel):
     name: str | None = None
     archived: bool | None = None
+    ride_start: str | None = None      # "HH:MM"
+    ride_speed: float | None = None    # km/h; explicit null → back to Komoot / default
 
 
 @app.patch("/api/library/{rid}")
 def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_user)):
-    """Rename and/or move to / from the archive."""
+    """Rename, move to / from the archive, ride settings (start time, average speed)."""
     if route_library.get(rid) is None:
         raise HTTPException(status_code=404, detail="Маршрут не найден")
     if body.name is not None:
@@ -306,6 +357,14 @@ def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_us
             raise HTTPException(
                 status_code=409,
                 detail=f"Активных маршрутов уже {route_library.MAX_ACTIVE} — сначала отправь в архив другой")
+    if body.ride_start is not None:
+        if not _HHMM.match(body.ride_start):
+            raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
+        route_library.update(rid, ride_start=body.ride_start)
+    if "ride_speed" in body.model_fields_set:
+        if body.ride_speed is not None and not 3 <= body.ride_speed <= 60:
+            raise HTTPException(status_code=400, detail="Скорость — от 3 до 60 км/ч")
+        route_library.update(rid, ride_speed=body.ride_speed)
     return route_library.get(rid)
 
 

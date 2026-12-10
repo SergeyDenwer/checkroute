@@ -776,8 +776,8 @@ def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
 #
 #   history  — days older than RECENT_DAYS: final, stored per cell and never refetched;
 #              each day only the missing days are fetched (archive API).
-#   recent   — the last RECENT_DAYS, today and FORECAST_DAYS ahead + hourly precipitation
-#              for the next hours, in one forecast-API request (past_days/forecast_days).
+#   recent   — the last RECENT_DAYS, today and FORECAST_DAYS ahead, daily and hourly,
+#              in one forecast-API request (past_days/forecast_days).
 #              Recent days are still revised by Open-Meteo and the forecast changes,
 #              so this part is refetched after RECENT_TTL_S.
 #
@@ -802,8 +802,10 @@ DAILY_VARS = [
     "temperature_2m_mean", "temperature_2m_max", "temperature_2m_min",
     "rain_sum", "snowfall_sum", "et0_fao_evapotranspiration", "wind_speed_10m_mean",
 ]
-HOURLY_VARS = ["rain", "showers", "snowfall"]
-NOW_PAST_HOURS, NOW_FORECAST_HOURS = 1, 6    # enough for "now + 2 h" for RECENT_TTL_S
+# Hourly: precipitation for the "raining now" check and the weather along the ride
+# (temperature, precipitation, wind) at the time each point is reached — see ride_weather.py.
+HOURLY_VARS = ["rain", "showers", "snowfall", "precipitation", "temperature_2m",
+               "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m"]
 MAX_LOCATIONS_PER_REQUEST = 50
 
 
@@ -848,11 +850,11 @@ def _om_batch(url: str, cells: list, params: dict) -> list:
 
 def _recent_for_cells(cells: list) -> list:
     """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S."""
-    # v2 in the name: wind in m/s
+    # version in the name: v2 wind in m/s, v3 full hourly forecast
     out = [None] * len(cells)
     missing = []
     for i, (lat, lon) in enumerate(cells):
-        path = os.path.join(WEATHER_DIR, f"recent2_{_cell_key(lat, lon)}.json")
+        path = os.path.join(WEATHER_DIR, f"recent3_{_cell_key(lat, lon)}.json")
         try:
             if time.time() - os.path.getmtime(path) < RECENT_TTL_S:
                 out[i] = _read_json(path)
@@ -866,12 +868,10 @@ def _recent_for_cells(cells: list) -> list:
             "hourly": ",".join(HOURLY_VARS),
             "past_days": RECENT_DAYS,
             "forecast_days": FORECAST_DAYS + 1,
-            "past_hours": NOW_PAST_HOURS,
-            "forecast_hours": NOW_FORECAST_HOURS,
         })
         for i, d in zip(missing, fresh):
             out[i] = d
-            _write_json(os.path.join(WEATHER_DIR, f"recent2_{_cell_key(*cells[i])}.json"), d)
+            _write_json(os.path.join(WEATHER_DIR, f"recent3_{_cell_key(*cells[i])}.json"), d)
     logger.info("weather recent: %d cells, %d from cache", len(cells), len(cells) - len(missing))
     return out
 

@@ -1,0 +1,161 @@
+"""Weather along the ride: for each checkpoint, the hourly forecast at the time the rider
+gets there (start time + distance / average speed).
+
+Temperature and wind are interpolated between hours; precipitation is the hourly sum of
+the hour the point falls into. Wind is split into the component along the direction of
+travel: positive — headwind, negative — tailwind.
+
+Weather comes from the per-cell cache shared with the moisture model
+(trail_moisture_v4._recent_for_cells), so a repeated call costs no Open-Meteo requests.
+"""
+
+import math
+from datetime import datetime, timedelta
+
+import trail_moisture_v4 as T
+
+DEFAULT_SPEED_KMH = 18.0
+DEFAULT_START = "09:00"
+# Along-track wind component that counts as head/tail wind, m/s
+WIND_SIDE_MS = 1.5
+# Calm below this wind speed, m/s
+CALM_MS = 2.0
+# Precipitation that counts as "rain on the way", mm/h
+RAIN_MMH = 0.2
+
+
+def _bearing(lat1, lon1, lat2, lon2) -> float:
+    """Initial bearing from point 1 to point 2, degrees clockwise from north."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(x, y)) % 360
+
+
+def _travel_bearings(points: list) -> list:
+    """Direction of travel at each point: from the previous to the next point (±1 km)."""
+    n = len(points)
+    out = []
+    for i in range(n):
+        a = i
+        while a > 0 and points[i]["km"] - points[a]["km"] < 0.5:
+            a -= 1
+        b = i
+        while b < n - 1 and points[b]["km"] - points[i]["km"] < 0.5:
+            b += 1
+        if a == b:
+            out.append(None)
+        else:
+            out.append(_bearing(points[a]["lat"], points[a]["lon"], points[b]["lat"], points[b]["lon"]))
+    return out
+
+
+def _hourly_at(hourly: dict, index: dict, t: datetime):
+    """Hourly values at local time t: temperature/wind interpolated, precipitation of the
+    hour that contains t (Open-Meteo hourly sums are for the preceding hour)."""
+    h0 = t.replace(minute=0, second=0, microsecond=0)
+    i0 = index.get(h0.strftime("%Y-%m-%dT%H:00"))
+    if i0 is None or i0 + 1 >= len(hourly["time"]):
+        return None
+    f = (t - h0).total_seconds() / 3600
+    i1 = i0 + 1
+
+    def lerp(key):
+        v0, v1 = hourly[key][i0], hourly[key][i1]
+        if v0 is None or v1 is None:
+            return v0 if v1 is None else v1
+        return v0 + (v1 - v0) * f
+
+    # wind direction: interpolate the vector (the direction the wind blows FROM)
+    def vec(i):
+        s, d = hourly["wind_speed_10m"][i], hourly["wind_direction_10m"][i]
+        if s is None or d is None:
+            return 0.0, 0.0
+        r = math.radians(d)
+        return s * math.sin(r), s * math.cos(r)
+    (x0, y0), (x1, y1) = vec(i0), vec(i1)
+    wx, wy = x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
+    ip = i0 + 1 if f > 0 else i0          # hour bucket that contains t
+    return {
+        "temp": lerp("temperature_2m"),
+        "wind": lerp("wind_speed_10m"),
+        "gust": lerp("wind_gusts_10m"),
+        "wind_from": math.degrees(math.atan2(wx, wy)) % 360 if (wx or wy) else None,
+        "precip": hourly["precipitation"][ip],
+        "snow": hourly["snowfall"][ip],
+    }
+
+
+def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dict:
+    """Weather at each checkpoint at arrival time. date "YYYY-MM-DD", start "HH:MM"
+    (local time of the route), speed — average km/h."""
+    points = payload["points"]
+    t0 = datetime.fromisoformat(f"{date}T{start}")
+    cells, index = T._group_by_cell([(p["lat"], p["lon"]) for p in points])
+    recent = T._recent_for_cells(cells)
+    idx_maps = [{t: k for k, t in enumerate(r["hourly"]["time"])} for r in recent]
+    bearings = _travel_bearings(points)
+
+    out = []
+    for p, ci, brg in zip(points, index, bearings):
+        t = t0 + timedelta(hours=p["km"] / speed_kmh)
+        w = _hourly_at(recent[ci]["hourly"], idx_maps[ci], t)
+        row = {"km": p["km"], "t": t.strftime("%H:%M")}
+        if w is None:
+            row["beyond"] = True          # outside the forecast range
+            out.append(row)
+            continue
+        head = None
+        cls = None
+        if w["wind"] is not None:
+            if w["wind_from"] is not None and brg is not None:
+                head = w["wind"] * math.cos(math.radians(w["wind_from"] - brg))
+            if w["wind"] < CALM_MS:
+                cls = "calm"
+            elif head is not None:
+                cls = "head" if head >= WIND_SIDE_MS else "tail" if head <= -WIND_SIDE_MS else "cross"
+        row.update({
+            "temp": _r(w["temp"], 1), "precip": _r(w["precip"], 1), "snow": _r(w["snow"], 1),
+            "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
+            "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "wind_cls": cls,
+        })
+        out.append(row)
+    return {"date": date, "start": start, "speed": speed_kmh,
+            "finish": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).strftime("%H:%M"),
+            "finish_next_day": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).date() > t0.date(),
+            "points": out, "summary": _summary(out, speed_kmh)}
+
+
+def _r(v, nd):
+    return None if v is None else round(v, nd) if nd else round(v)
+
+
+def _summary(rows: list, speed: float) -> dict:
+    known = [r for r in rows if not r.get("beyond")]
+    if not known:
+        return {"beyond": True}
+    temps = [r["temp"] for r in known if r.get("temp") is not None]
+    # each point stands for the distance to the next one
+    steps = [(rows[i + 1]["km"] - rows[i]["km"]) if i + 1 < len(rows) else 0 for i in range(len(rows))]
+    total = sum(s for r, s in zip(rows, steps) if not r.get("beyond")) or 1.0
+
+    def share(cls):
+        return round(100 * sum(s for r, s in zip(rows, steps) if r.get("wind_cls") == cls) / total)
+
+    wet = [r for r in known if (r.get("precip") or 0) >= RAIN_MMH]
+    rain_mm = sum((r.get("precip") or 0) * s / speed for r, s in zip(rows, steps) if not r.get("beyond"))
+    gusts = [r["gust"] for r in known if r.get("gust") is not None]
+    return {
+        "temp_min": min(temps) if temps else None,
+        "temp_max": max(temps) if temps else None,
+        "rain_from_km": wet[0]["km"] if wet else None,
+        "rain_from_t": wet[0]["t"] if wet else None,
+        "rain_km": round(sum(s for r, s in zip(rows, steps) if (r.get("precip") or 0) >= RAIN_MMH), 1),
+        "rain_mm": round(rain_mm, 1),          # roughly what falls on the rider
+        "snow": any((r.get("snow") or 0) > 0 for r in known),
+        "head_pct": share("head"), "tail_pct": share("tail"),
+        "cross_pct": share("cross"), "calm_pct": share("calm"),
+        "gust_max": max(gusts) if gusts else None,
+        "partial": len(known) < len(rows),      # part of the ride is beyond the forecast
+    }

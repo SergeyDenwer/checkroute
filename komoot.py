@@ -68,6 +68,25 @@ def fetch_tour(url: str) -> dict:
             "url": canonical_url(tour_id), "points": pts}
 
 
+def fetch_speed(url: str) -> Optional[float]:
+    """Planned average speed of a tour, km/h (Komoot's distance / duration), or None."""
+    try:
+        tour_id, token = parse_url(url)
+        r = requests.get(API.format(id=tour_id), params={"share_token": token} if token else None,
+                         timeout=20, headers={"User-Agent": "Mozilla/5.0 (CheckRoute)",
+                                              "Accept": "application/hal+json"})
+        if r.status_code != 200:
+            return None
+        d = r.json()
+        dist, dur = d.get("distance"), d.get("duration")
+        if not dist or not dur:
+            return None
+        return round(dist / 1000 / (dur / 3600), 1)
+    except Exception as e:
+        logger.warning("komoot speed %s: %s", url, e)
+        return None
+
+
 def write_gpx(tour: dict, path: str) -> None:
     rows = []
     for lat, lon, ele in tour["points"]:

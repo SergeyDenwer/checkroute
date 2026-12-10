@@ -2,7 +2,7 @@
 
 Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
   data/library.json         — [{id, name, komoot, added_at, last_aid, analyzed_at,
-                                archived, archived_at}, ...]
+                                archived, archived_at, ride_start, ride_speed, komoot_speed}, ...]
   data/routes/<id>.gpx      — the tracks themselves
 
 Active routes are recomputed by the batch refresh; there are at most MAX_ACTIVE of
@@ -146,6 +146,18 @@ def set_archived(rid: str, archived: bool) -> Optional[dict]:
         r["archived_at"] = datetime.now().isoformat(timespec="seconds") if archived else None
         _write(items)
         return r
+
+
+def update(rid: str, **fields) -> Optional[dict]:
+    """Set arbitrary fields of a route (ride settings, cached Komoot speed)."""
+    with _locked():
+        items = _load()
+        for r in items:
+            if r["id"] == rid:
+                r.update(fields)
+                _write(items)
+                return r
+    return None
 
 
 def remove(rid: str) -> bool:
