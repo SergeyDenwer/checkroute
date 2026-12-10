@@ -63,6 +63,8 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
     i1 = i0 + 1
 
     def lerp(key):
+        if key not in hourly:
+            return None
         v0, v1 = hourly[key][i0], hourly[key][i1]
         if v0 is None or v1 is None:
             return v0 if v1 is None else v1
@@ -80,6 +82,7 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
     ip = i0 + 1 if f > 0 else i0          # hour bucket that contains t
     return {
         "temp": lerp("temperature_2m"),
+        "feels": lerp("apparent_temperature"),   # "feels like": wind, humidity, sun
         "wind": lerp("wind_speed_10m"),
         "gust": lerp("wind_gusts_10m"),
         "wind_from": math.degrees(math.atan2(wx, wy)) % 360 if (wx or wy) else None,
@@ -118,7 +121,7 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
             elif head is not None:
                 cls = "head" if head >= WIND_SIDE_MS else "tail" if head <= -WIND_SIDE_MS else "cross"
         row.update({
-            "temp": _r(w["temp"], 1), "precip": _r(w["precip"], 1), "snow": _r(w["snow"], 1),
+            "temp": _r(w["temp"], 1), "feels": _r(w["feels"], 1), "precip": _r(w["precip"], 1), "snow": _r(w["snow"], 1),
             "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
             "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "side": _r(side, 1),
             "brg": _r(brg, 0), "wind_cls": cls,
@@ -139,6 +142,7 @@ def _summary(rows: list, speed: float) -> dict:
     if not known:
         return {"beyond": True}
     temps = [r["temp"] for r in known if r.get("temp") is not None]
+    feels = [r["feels"] for r in known if r.get("feels") is not None]
     # each point stands for the distance to the next one
     steps = [(rows[i + 1]["km"] - rows[i]["km"]) if i + 1 < len(rows) else 0 for i in range(len(rows))]
     total = sum(s for r, s in zip(rows, steps) if not r.get("beyond")) or 1.0
@@ -152,6 +156,8 @@ def _summary(rows: list, speed: float) -> dict:
     return {
         "temp_min": min(temps) if temps else None,
         "temp_max": max(temps) if temps else None,
+        "feels_min": min(feels) if feels else None,
+        "feels_max": max(feels) if feels else None,
         "rain_from_km": wet[0]["km"] if wet else None,
         "rain_from_t": wet[0]["t"] if wet else None,
         "rain_km": round(sum(s for r, s in zip(rows, steps) if (r.get("precip") or 0) >= RAIN_MMH), 1),
