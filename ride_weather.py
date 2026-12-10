@@ -2,8 +2,9 @@
 gets there (start time + distance / average speed).
 
 Temperature and wind are interpolated between hours; precipitation is the hourly sum of
-the hour the point falls into. Wind is split into the component along the direction of
-travel: positive — headwind, negative — tailwind.
+the hour the point falls into. Wind is split into components relative to the direction
+of travel: head (positive — headwind, negative — tailwind) and side (positive — from the
+right, negative — from the left).
 
 Weather comes from the per-cell cache shared with the moisture model
 (trail_moisture_v4._recent_for_cells), so a repeated call costs no Open-Meteo requests.
@@ -106,11 +107,12 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
             row["beyond"] = True          # outside the forecast range
             out.append(row)
             continue
-        head = None
+        head = side = None
         cls = None
         if w["wind"] is not None:
             if w["wind_from"] is not None and brg is not None:
                 head = w["wind"] * math.cos(math.radians(w["wind_from"] - brg))
+                side = w["wind"] * math.sin(math.radians(w["wind_from"] - brg))
             if w["wind"] < CALM_MS:
                 cls = "calm"
             elif head is not None:
@@ -118,7 +120,8 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
         row.update({
             "temp": _r(w["temp"], 1), "precip": _r(w["precip"], 1), "snow": _r(w["snow"], 1),
             "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
-            "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "wind_cls": cls,
+            "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "side": _r(side, 1),
+            "brg": _r(brg, 0), "wind_cls": cls,
         })
         out.append(row)
     return {"date": date, "start": start, "speed": speed_kmh,
