@@ -40,6 +40,9 @@ from trail_moisture_v4 import (
     fetch_aspect_batch,
     fetch_clay_batch,
     soil_second_opinion,
+    fetch_soil_reference_for,
+    our_relative,
+    om_relative,
     compute_slopes_for_sampled,
     apply_surface_modifiers,
     simulate_moisture,
@@ -168,6 +171,8 @@ def _summary_caption(map_data: RouteMapData, day_idx: int, route_name: str = "")
         lines.append(f"📍 {route_name}")
     if day_idx == 0 and map_data.rain_now:
         lines.append("🌧 Сейчас идёт дождь")
+    elif day_idx == 0 and map_data.snow_now:
+        lines.append("🌨 Сейчас идёт снег")
     lines.append(f"{VERDICT_EMOJI.get(day.level, '')} {day.label.capitalize()} {VERDICT_SHORT[day.level]}")
 
     # Когда станет лучше (или хуже) — первый подходящий день после выбранного
@@ -197,7 +202,10 @@ def _summary_caption(map_data: RouteMapData, day_idx: int, route_name: str = "")
 
     so = map_data.second_opinion
     if day_idx == 0 and so and not so.get("agree", True):
-        lines.append("🛰 Open-Meteo видит почву иначе — прогноз менее надёжен")
+        if so.get("om_pct", 0) > so.get("our_pct", 0):
+            lines.append("🛰 Open-Meteo: почва мокрее, грязи может быть больше")
+        else:
+            lines.append("🛰 Open-Meteo: почва суше, может оказаться лучше")
     return "\n".join(lines)
 
 
@@ -395,7 +403,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     unpaved_pairs = [lat_lon_pairs[i] for i in unpaved_indices]
 
     weather_by_index: dict = {}
-    rain_now = False
+    rain_now = snow_now = False
     rain_now_mm = 0.0
     if unpaved_pairs:
         await message.edit_text(
@@ -412,7 +420,7 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
         except Exception as e:
             logger.warning("Weather batch error: %s", e)
         try:
-            rain_now, rain_now_mm = await asyncio.to_thread(
+            rain_now, rain_now_mm, snow_now, _ = await asyncio.to_thread(
                 check_current_rain_batch, unpaved_pairs
             )
         except WeatherLimitError:
@@ -527,7 +535,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     # и состояние каждой точки по дням для карты (сегодня + 6 дней)
     forecast_rows = []
     forecast_info = forecast_trail_drying(results, verbose=False)
-    second_opinion = await asyncio.to_thread(soil_second_opinion, results)
+    soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results)
+    second_opinion = soil_second_opinion(results, soil_ref) if soil_ref else None
     if second_opinion:
         logger.info("second opinion: %s", second_opinion)
     today = datetime.now().date()
@@ -569,6 +578,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                                        statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
                                        moisture=moisture, phases=phases))
 
+    _fill_model_layers(map_days, results, soil_ref)
+
     card_data = RouteCardData(
         route_name=route_name or "Маршрут",
         length_km=round(total_distance, 1),
@@ -591,10 +602,26 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
             info=point_info,
             second_opinion=second_opinion,
             rain_now=rain_now,
+            snow_now=snow_now and not rain_now,
         ),
     )
 
     return card_data, None
+
+
+def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
+    """Слои «наша модель / Open-Meteo» для Mini App: по каждой грунтовой точке и дню —
+    насколько мокрее обычного (процентиль за 45 дней) по каждой модели."""
+    for day in map_days:
+        n = len(day.statuses)
+        day.our_rel, day.om_rel = [None] * n, [None] * n
+        for k, r in enumerate(results):
+            i = r["idx"]
+            m = day.moisture[i] if i < len(day.moisture) else None
+            if m is not None:
+                day.our_rel[i] = our_relative(r.get("index_history"), m / 100)
+            if soil_ref and k < len(soil_ref):
+                day.om_rel[i] = om_relative(soil_ref[k], day.date)
 
 
 class _QuietMsg:
