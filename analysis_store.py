@@ -102,6 +102,29 @@ def build_payload(route_name: str, card_data) -> dict:
     }
 
 
+# Below this share of unpaved distance a route counts as paved ("asphalt" tab in the app)
+GROUND_MIN_SHARE = 0.05
+
+
+def ground_share(payload: dict) -> Optional[float]:
+    """Share of the route distance that is not paved (first day's statuses)."""
+    pts = payload.get("points") or []
+    st = (payload.get("days") or [{}])[0].get("statuses") or []
+    total = ground = 0.0
+    for i, p in enumerate(pts):
+        step = (pts[i + 1]["km"] if i + 1 < len(pts) else p["km"]) - p["km"]
+        total += step
+        if i < len(st) and st[i] != "paved":
+            ground += step
+    return round(ground / total, 3) if total else None
+
+
+def route_kind(payload: dict) -> str:
+    """"gravel" — has unpaved stretches worth a mud forecast, "paved" — (almost) all asphalt."""
+    share = ground_share(payload)
+    return "paved" if share is not None and share < GROUND_MIN_SHARE else "gravel"
+
+
 def save(payload: dict) -> str:
     aid = uuid.uuid4().hex[:12]
     payload = {"id": aid, **payload}

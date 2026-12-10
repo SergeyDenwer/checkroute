@@ -104,6 +104,12 @@ def require_user(authorization: str = Header(default=""),
 
 app = FastAPI(title="CheckRoute API", docs_url=None, redoc_url=None, openapi_url=None)
 
+# routes saved before gravel / paved kinds existed
+try:
+    route_library.backfill_kinds()
+except Exception:
+    logging.getLogger(__name__).exception("backfill kinds")
+
 
 @app.get("/api/analyses")
 def recent_analyses(user: dict = Depends(require_user)):
@@ -289,18 +295,6 @@ def _aware(ts: str | None) -> str | None:
     return datetime.fromisoformat(ts).astimezone().isoformat() if ts else None
 
 
-def _ground_share(payload: dict):
-    """Share of the route distance that is not paved (first day's statuses)."""
-    pts, st = payload.get("points") or [], (payload.get("days") or [{}])[0].get("statuses") or []
-    total = ground = 0.0
-    for i, p in enumerate(pts):
-        step = (pts[i + 1]["km"] if i + 1 < len(pts) else p["km"]) - p["km"]
-        total += step
-        if i < len(st) and st[i] != "paved":
-            ground += step
-    return round(ground / total, 3) if total else None
-
-
 @app.get("/api/library")
 def library(user: dict = Depends(require_user)):
     """"My routes" with per-day verdicts from the latest analysis, plus the active limit."""
@@ -318,11 +312,13 @@ def library(user: dict = Depends(require_user)):
             "archived": bool(r.get("archived")),
             "archived_at": _aware(r.get("archived_at")),
             "length_km": p.get("length_km") if p else None,
-            "ground_share": _ground_share(p) if p else None,
+            "ground_share": analysis_store.ground_share(p) if p else None,
+            "kind": route_library.kind_of(r),
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in p["days"]] if p else [],
         })
     return {"items": items, "active": route_library.active_count(routes),
+            "active_by_kind": {k: route_library.active_count(routes, k) for k in route_library.KINDS},
             "max_active": route_library.MAX_ACTIVE}
 
 
@@ -366,10 +362,11 @@ def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_us
     if body.archived is not None:
         try:
             route_library.set_archived(rid, body.archived)
-        except route_library.ActiveLimitError:
+        except route_library.ActiveLimitError as e:
+            tab = "асфальтовых" if e.kind == "paved" else "гревел-"
             raise HTTPException(
                 status_code=409,
-                detail=f"Активных маршрутов уже {route_library.MAX_ACTIVE} — сначала отправь в архив другой")
+                detail=f"Активных {tab} маршрутов уже {route_library.MAX_ACTIVE} — сначала отправь в архив другой")
     if body.ride_start is not None:
         if not _HHMM.match(body.ride_start):
             raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
@@ -391,6 +388,7 @@ def library_remove(rid: str, user: dict = Depends(require_user)):
 class Refresh(BaseModel):
     route_id: str | None = None
     force: bool = False
+    kind: str | None = None     # "gravel" / "paved": only active routes of that tab
 
 
 @app.post("/api/library/refresh")
@@ -398,7 +396,9 @@ def library_refresh(body: Refresh, user: dict = Depends(require_user)):
     """Recompute stale routes (or a single one) — background job."""
     if body.route_id and route_library.get(body.route_id) is None:
         raise HTTPException(status_code=404, detail="Маршрут не найден")
-    job = jobs.submit_refresh(user["key"], body.route_id, body.force)
+    if body.kind is not None and body.kind not in route_library.KINDS:
+        raise HTTPException(status_code=400, detail="Неизвестный тип маршрутов")
+    job = jobs.submit_refresh(user["key"], body.route_id, body.force, body.kind)
     return jobs.public(job)
 
 

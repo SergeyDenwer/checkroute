@@ -2,12 +2,15 @@
 
 Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
   data/library.json         — [{id, name, komoot, added_at, last_aid, analyzed_at,
-                                archived, archived_at, ride_start, ride_speed, komoot_speed}, ...]
+                                archived, archived_at, kind, ride_start, ride_speed,
+                                komoot_speed}, ...]
   data/routes/<id>.gpx      — the tracks themselves
 
-Active routes are recomputed by the batch refresh; there are at most MAX_ACTIVE of
-them. Archived routes keep their last analysis and are only recomputed on request.
-A route added while the active list is full goes straight to the archive.
+Routes are of two kinds (from the latest analysis): "gravel" and "paved" (under 5%
+unpaved, only the weather along the ride matters). Active routes are recomputed by the
+batch refresh; there are at most MAX_ACTIVE of them of each kind. Archived routes (one
+archive for both kinds) keep their last analysis and are only recomputed on request.
+A route added while the active list of its kind is full goes straight to the archive.
 
 Written by the API and background jobs (threads), so every change happens under a file
 lock: read → modify → write atomically.
@@ -20,6 +23,8 @@ import os
 import re
 import secrets
 import shutil
+
+import analysis_store
 from contextlib import contextmanager
 from datetime import datetime
 from typing import List, Optional
@@ -64,16 +69,27 @@ def _write(items: list) -> None:
     os.replace(tmp, LIB_PATH)
 
 
+KINDS = ("gravel", "paved")
+
+
 class ActiveLimitError(Exception):
-    """The active list is full (MAX_ACTIVE)."""
+    """The active list of this kind is full (MAX_ACTIVE)."""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.kind = kind
 
 
 def _load() -> list:
     return _read() or []
 
 
-def active_count(items: list) -> int:
-    return sum(1 for r in items if not r.get("archived"))
+def kind_of(r: dict) -> str:
+    return r.get("kind") or "gravel"
+
+
+def active_count(items: list, kind: Optional[str] = None) -> int:
+    return sum(1 for r in items if not r.get("archived") and (kind is None or kind_of(r) == kind))
 
 
 def list_routes() -> List[dict]:
@@ -93,10 +109,10 @@ def gpx_path(rid: str) -> str:
     return os.path.join(GPX_DIR, f"{rid}.gpx")
 
 
-def add(name: str, src_gpx: str, komoot: str = "") -> dict:
+def add(name: str, src_gpx: str, komoot: str = "", kind: str = "gravel") -> dict:
     """Add a route (a copy of the GPX). If the same Komoot tour or a route with the same
     name already exists, update its track instead of creating a duplicate. A new route
-    goes to the archive when the active list is full. Returns the entry."""
+    goes to the archive when the active list of its kind is full. Returns the entry."""
     with _locked():
         items = _load()
         same = next((r for r in items if komoot and r.get("komoot") == komoot), None) or \
@@ -110,8 +126,8 @@ def add(name: str, src_gpx: str, komoot: str = "") -> dict:
         rid = secrets.token_hex(6)
         shutil.copyfile(src_gpx, os.path.join(GPX_DIR, f"{rid}.gpx"))
         now = datetime.now().isoformat(timespec="seconds")
-        full = active_count(items) >= MAX_ACTIVE
-        item = {"id": rid, "name": name, "komoot": komoot, "added_at": now,
+        full = active_count(items, kind) >= MAX_ACTIVE
+        item = {"id": rid, "name": name, "komoot": komoot, "added_at": now, "kind": kind,
                 "last_aid": None, "analyzed_at": None,
                 "archived": full, "archived_at": now if full else None}
         items.append(item)
@@ -140,8 +156,8 @@ def set_archived(rid: str, archived: bool) -> Optional[dict]:
             return None
         if bool(r.get("archived")) == archived:
             return r
-        if not archived and active_count(items) >= MAX_ACTIVE:
-            raise ActiveLimitError()
+        if not archived and active_count(items, kind_of(r)) >= MAX_ACTIVE:
+            raise ActiveLimitError(kind_of(r))
         r["archived"] = archived
         r["archived_at"] = datetime.now().isoformat(timespec="seconds") if archived else None
         _write(items)
@@ -175,14 +191,33 @@ def remove(rid: str) -> bool:
 
 
 def set_analysis(rid: str, aid: str) -> None:
-    """Record the route's latest analysis (for the summary and the Mini App)."""
+    """Record the route's latest analysis; the kind (gravel / paved) follows from it."""
+    payload = analysis_store.load(aid)
     with _locked():
         items = _load()
         for r in items:
             if r["id"] == rid:
                 r["last_aid"] = aid
                 r["analyzed_at"] = datetime.now().isoformat(timespec="seconds")
+                if payload:
+                    r["kind"] = analysis_store.route_kind(payload)
         _write(items)
+
+
+def backfill_kinds() -> int:
+    """Set the kind of routes saved before kinds existed (from their latest analysis)."""
+    with _locked():
+        items = _load()
+        n = 0
+        for r in items:
+            if "kind" not in r and r.get("last_aid"):
+                payload = analysis_store.load(r["last_aid"])
+                if payload:
+                    r["kind"] = analysis_store.route_kind(payload)
+                    n += 1
+        if n:
+            _write(items)
+    return n
 
 
 def find_by_aid(aid: str) -> Optional[dict]:

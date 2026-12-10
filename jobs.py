@@ -109,11 +109,12 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             _update(job, error=err or "Не удалось посчитать маршрут")
             _finish(job, f"❌ {name}", job["error"], ok=False)
             return
-        aid = analysis_store.save(analysis_store.build_payload(name, card))
+        payload = analysis_store.build_payload(name, card)
+        aid = analysis_store.save(payload)
         route_library.keep_upload(aid, gpx_path)
         route_id = None
         if save:
-            item = route_library.add(name, gpx_path, komoot=komoot)
+            item = route_library.add(name, gpx_path, komoot=komoot, kind=analysis_store.route_kind(payload))
             route_library.set_analysis(item["id"], aid)
             route_id = item["id"]
             _update(job, archived=bool(item.get("archived")))
@@ -135,20 +136,26 @@ def _run_analysis(job, gpx_path, name, save, komoot):
 
 # ── Refresh of "my routes" ────────────────────────────────────────────────
 
-def submit_refresh(user: str, route_id: str = None, force: bool = False) -> dict:
-    """Recompute stale routes (or a single route_id; force — even fresh ones)."""
-    job = _new("refresh", user, "Мои маршруты" if route_id is None else "")
-    _pool.submit(_run_refresh, job, route_id, force)
+KIND_RU = {"gravel": "Гревел", "paved": "Асфальт"}
+
+
+def submit_refresh(user: str, route_id: str = None, force: bool = False, kind: str = None) -> dict:
+    """Recompute stale active routes of a kind (all kinds if None), or a single route_id;
+    force — even fresh ones."""
+    name = "" if route_id else KIND_RU.get(kind, "Мои маршруты")
+    job = _new("refresh", user, name)
+    _pool.submit(_run_refresh, job, route_id, force, kind)
     return job
 
 
-def _run_refresh(job, route_id, force):
+def _run_refresh(job, route_id, force, kind=None):
     _update(job, status="running", stage="Жду другой пересчёт" if _refresh_lock.locked() else "Начинаю")
     with _refresh_lock:
         try:
             # batch refresh covers active routes only; a single route_id may be archived
             routes = [r for r in route_library.list_routes()
-                      if (r["id"] == route_id if route_id else not r.get("archived"))
+                      if (r["id"] == route_id if route_id else
+                          not r.get("archived") and (kind is None or route_library.kind_of(r) == kind))
                       and (force or not pipeline.is_fresh(r))]
             if route_id and routes:
                 _update(job, name=routes[0]["name"])

@@ -29,9 +29,11 @@ snapshot is kept separately.
 
 `data/` holds persistent data (never delete); `cache/` is disposable.
 
-Saved routes are active (at most `MAX_ACTIVE_ROUTES`, default 10 — the batch refresh
-recomputes them) or archived (kept, recomputed only on request). A route added while
-the active list is full goes to the archive.
+Saved routes are gravel or paved (under 5% unpaved — only the weather along the ride
+matters), from the latest analysis. Each kind has its own active list (at most
+`MAX_ACTIVE_ROUTES`, default 10, recomputed by the batch refresh of that tab); the
+archive is shared and recomputed only on request. A route added while the active list
+of its kind is full goes to the archive.
 
 ## API
 
@@ -49,11 +51,11 @@ Every `/api/*` endpoint except login and health requires either
 | GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
 | GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
 | GET | `/api/analyses/{aid}/ride?date&start?&speed?&rid?` | weather at each point at arrival time (start + km / speed): temperature, precipitation, wind vs direction of travel; defaults from the saved route, then Komoot's planned speed |
-| GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`, `ground_share` (unpaved share of the distance); `active` / `max_active` |
+| GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`, `kind` (gravel / paved), `ground_share`; `active`, `active_by_kind`, `max_active` |
 | POST | `/api/library` `{aid, name?}` | save an analysed GPX |
 | PATCH | `/api/library/{id}` `{name?, archived?, ride_start?, ride_speed?}` | rename / archive (409 when the active list is full) / ride settings |
 | DELETE | `/api/library/{id}` | delete |
-| POST | `/api/library/refresh` `{route_id?, force?}` | recompute stale active routes (or one route) → job |
+| POST | `/api/library/refresh` `{route_id?, force?, kind?}` | recompute stale active routes of a kind (or one route) → job |
 
 Job lifecycle: `queued → running → done | error`. While the app is open it
 polls `/api/jobs/{id}`; on completion the server sends a push (`data.job_id`,
