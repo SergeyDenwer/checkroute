@@ -241,6 +241,43 @@ def sample_points_by_distance(points, sample_km=5.0):
 # Surfaces not worth analysing (there is no mud on them)
 PAVED_SURFACES = {"asphalt", "paved", "concrete", "sett"}
 
+# OSM surface values → the keys the model knows (SURFACE_SOIL_MODIFIERS / PAVED_SURFACES).
+# Values that are not listed and not known pass through and get loam-like defaults.
+SURFACE_ALIASES = {
+    "earth": "ground", "soil": "ground", "clay": "ground",
+    "pebblestone": "gravel", "rock": "gravel", "rocks": "gravel", "stone": "gravel", "scree": "gravel",
+    "woodchips": "compacted",
+    "grass_paver": "grass",
+    "chipseal": "asphalt",
+    "concrete:plates": "concrete", "concrete:lanes": "concrete",
+    "paving_stones": "sett", "cobblestone": "sett", "unhewn_cobblestone": "sett", "bricks": "sett",
+    "metal": "paved", "wood": "paved",
+}
+
+# tracktype (how firm a track is) when there is no surface tag. From the OSM wiki:
+# grade1 solid (paved or heavily compacted) … grade5 soft (soil/sand/grass).
+TRACKTYPE_SURFACE = {
+    "grade1": "fine_gravel",
+    "grade2": "compacted",
+    "grade3": "mixed",
+    "grade4": "ground",
+    "grade5": "grass",
+}
+
+# highway types without a surface tag that are paved almost everywhere
+_PAVED_BY_DEFAULT = {
+    "motorway", "trunk", "primary", "secondary", "tertiary",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+    "residential", "living_street", "cycleway", "pedestrian",
+}
+# minor roads without a surface tag: often unpaved outside towns (Georgia) → firm dirt road
+_MINOR_BY_DEFAULT = {"unclassified", "service", "road"}
+
+
+def normalize_surface(value: str) -> str:
+    v = (value or "").strip().lower().split(";")[0]
+    return SURFACE_ALIASES.get(v, v)
+
 
 class WeatherLimitError(Exception):
     """Open-Meteo hourly/daily limit exhausted — retrying requests is pointless."""
@@ -539,6 +576,8 @@ SURFACE_SOIL_MODIFIERS = {
     "grass":        {"capacity_mult": 1.10, "desorptivity_mult": 0.85, "snow_factor": 1.0},
     "sand":         {"capacity_mult": 0.40, "desorptivity_mult": 3.0,  "snow_factor": 0.65},
     "mud":          {"capacity_mult": 1.30, "desorptivity_mult": 0.65, "snow_factor": 1.0},
+    # tracktype=grade3 without a surface tag: a mix of hard and soft materials
+    "mixed":        {"capacity_mult": 0.80, "desorptivity_mult": 1.2,  "snow_factor": 0.6},
 }
 
 
@@ -552,11 +591,6 @@ _OVERPASS_HEADERS = {"User-Agent": "CheckRouteBot/1.0 (trail moisture analysis)"
 _OVERPASS_RETRY_CODES = {400, 406, 502, 503, 504}
 
 # OSM highway types that are implicitly paved even without a surface tag
-_PAVED_HIGHWAY_TYPES = {
-    "motorway", "trunk", "primary", "secondary", "tertiary",
-    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
-    "residential", "living_street", "service", "road",
-}
 
 
 def _overpass_wait_for_slot(timeout: int = 60) -> bool:
@@ -641,98 +675,75 @@ def _overpass_post(query: str, timeout: int) -> requests.Response:
     raise last_exc
 
 
-def fetch_surface_types_batch(lat_lon_pairs: list) -> list:
-    """
-    A single Overpass query for all points at once (union of around-queries).
-    Returns a list of surfaces in the same order as the input points.
-    """
-    if not lat_lon_pairs:
-        return []
+def _dist_to_polyline_m(lat: float, lon: float, geom: list) -> float:
+    """Distance from a point to a polyline (way geometry), metres. Local equirectangular
+    projection — exact enough within the 30 m search radius."""
+    k = math.cos(math.radians(lat)) * 111_320.0
+    px, py = 0.0, 0.0
+    pts = [((n["lon"] - lon) * k, (n["lat"] - lat) * 111_320.0) for n in geom]
+    if len(pts) == 1:
+        return math.hypot(*pts[0])
+    best = float("inf")
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        dx, dy = x2 - x1, y2 - y1
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L2))
+        best = min(best, math.hypot(x1 + t * dx - px, y1 + t * dy - py))
+    return best
 
-    clauses = "".join(
-        f"way(around:30,{lat},{lon})[highway];"
-        for lat, lon in lat_lon_pairs
-    )
-    query = f"[out:json][timeout:90];({clauses});out body geom;"
 
-    if not _overpass_wait_for_slot(timeout=90):
-        logger.warning("fetch_surface_types_batch: no Overpass slot → all error")
-        return ["error"] * len(lat_lon_pairs)
+# Ways this much farther than the nearest one still count as "the same road"
+# (overlapping or doubled ways, GPS offset of the track).
+SAME_ROAD_M = 6.0
 
-    elements = None
-    for attempt in range(3):
-        try:
-            resp = _overpass_post(query, timeout=90)
-        except Exception as e:
-            logger.warning("fetch_surface_types_batch exception attempt %d: %s", attempt + 1, e)
-            return ["error"] * len(lat_lon_pairs)
 
-        if resp.status_code == 429:
-            logger.warning("fetch_surface_types_batch: 429, waiting for slot...")
-            if not _overpass_wait_for_slot(timeout=90):
-                return ["error"] * len(lat_lon_pairs)
-            continue
-
-        if resp.status_code in (502, 503, 504):
-            wait = 5 * (attempt + 1)
-            logger.warning("fetch_surface_types_batch HTTP %s, retry in %ds", resp.status_code, wait)
-            time.sleep(wait)
-            continue
-
-        if resp.status_code != 200:
-            logger.warning("fetch_surface_types_batch HTTP %s → all error", resp.status_code)
-            return ["error"] * len(lat_lon_pairs)
-
-        elements = resp.json().get("elements", [])
-        break
-
-    if elements is None:
-        return ["error"] * len(lat_lon_pairs)
-
-    results = [
-        _find_surface_for_point(lat, lon, elements, radius_m=30)
-        for lat, lon in lat_lon_pairs
-    ]
-    return results
+def way_surface(tags: dict):
+    """Surface of a way from its tags: surface → tracktype → highway type.
+    Returns (surface, source) or (None, None) when the tags say nothing."""
+    if tags.get("surface"):
+        return normalize_surface(tags["surface"]), "surface"
+    if tags.get("tracktype") in TRACKTYPE_SURFACE:
+        return TRACKTYPE_SURFACE[tags["tracktype"]], "tracktype"
+    hw = tags.get("highway")
+    if hw in _PAVED_BY_DEFAULT:
+        return "asphalt", "highway"
+    if hw in _MINOR_BY_DEFAULT:
+        return "compacted", "highway"
+    return None, None
 
 
 def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float) -> str:
-    """Determine the surface type for a point from preloaded OSM ways with geometry."""
+    """Surface at a track point from preloaded OSM ways with geometry.
+
+    The nearest way (by distance to its line, not to its nodes) is the road we are on.
+    Ways within SAME_ROAD_M of it are treated as the same road, and the most specific
+    tag among them wins (surface > tracktype > highway type). A farther road never
+    overrides the nearest one — a tagged highway next to an untagged track is not the track.
+    Nothing nearby, or no informative tags → "ground"."""
     nearby = []
     for el in ways:
-        geom = el.get("geometry", [])
+        geom = el.get("geometry") or []
         if not geom:
             continue
-        min_dist_km = min(
-            haversine_distance(lat, lon, node["lat"], node["lon"])
-            for node in geom
-        )
-        if min_dist_km * 1000 <= radius_m:
-            nearby.append((min_dist_km, el))
-
+        d = _dist_to_polyline_m(lat, lon, geom)
+        if d <= radius_m:
+            nearby.append((d, el))
     if not nearby:
-        logger.debug("_find_surface (%.5f, %.5f) no ways within %dm → ground", lat, lon, radius_m)
         return "ground"
 
     nearby.sort(key=lambda x: x[0])
-    logger.debug("_find_surface (%.5f, %.5f) ways=%s", lat, lon,
-                 [(el["tags"].get("highway"), el["tags"].get("surface")) for _, el in nearby])
-
-    for _, el in nearby:
-        if "surface" in el.get("tags", {}):
-            result = el["tags"]["surface"]
-            logger.info("_find_surface (%.5f, %.5f) surface_tag=%s", lat, lon, result)
-            return result
-
-    for _, el in nearby:
-        hw = el.get("tags", {}).get("highway")
-        if hw in _PAVED_HIGHWAY_TYPES:
-            logger.info("_find_surface (%.5f, %.5f) highway=%s → asphalt", lat, lon, hw)
-            return "asphalt"
-
-    hw_types = [el.get("tags", {}).get("highway") for _, el in nearby]
-    logger.info("_find_surface (%.5f, %.5f) highway=%s → ground", lat, lon, hw_types)
-    return "ground"
+    same = [el for d, el in nearby if d <= nearby[0][0] + SAME_ROAD_M]
+    rank = {"surface": 0, "tracktype": 1, "highway": 2}
+    best = None
+    for el in same:
+        surf, src = way_surface(el.get("tags", {}))
+        if surf and (best is None or rank[src] < rank[best[1]]):
+            best = (surf, src)
+    if best is None:
+        logger.debug("_find_surface (%.5f, %.5f) highway=%s → ground", lat, lon,
+                     [el.get("tags", {}).get("highway") for el in same])
+        return "ground"
+    return best[0]
 
 
 # Track points are ~300 m apart, while Open-Meteo models compute precipitation on
@@ -1076,7 +1087,8 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
                             slope_deg: float = 0.0,
                             aspect_deg: float = None,
                             terrain_slope_deg: float = None,
-                            clay_pct: float = None) -> dict:
+                            clay_pct: float = None,
+                            tpi_m: float = None) -> dict:
     """
     Return a copy of soil_params adjusted for the surface type,
     vegetation canopy, slope and slope aspect.
@@ -1113,6 +1125,12 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
     because a track can follow a horizontal contour (slope_deg=0°) on a clearly
     aspected slope — in that case the along-track slope would suppress the aspect effect.
     If terrain_slope_deg is not given, falls back to slope_deg.
+
+    tpi_m — topographic position (DEM): elevation minus the mean of a 250 m ring.
+    Water runs off ridges and collects in hollows and on valley floors, and a single-point
+    bucket model misses that. relief_wetness(): −1 (ridge) … +1 (flat hollow); a hollow
+    gets extra water (run-on) and slower drainage (high water table), a ridge the opposite.
+    Coefficients are moderate first guesses, not calibrated.
     """
     mods = SURFACE_SOIL_MODIFIERS.get(surface, {"capacity_mult": 1.0, "desorptivity_mult": 1.0, "snow_factor": 1.0})
 
@@ -1161,7 +1179,35 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
         "is_forest":         is_forest,
     }
 
-    return apply_texture(result, clay_pct)
+    result = apply_texture(result, clay_pct)
+    w = relief_wetness(tpi_m, terrain_slope_deg)
+    result["relief_w"] = w
+    if w > 0:
+        result["rain_factor"] *= 1.0 + RUNON_MAX * w
+        result["drainage_rate"] *= 1.0 - HOLLOW_DRAIN_CUT * w
+    elif w < 0:
+        result["rain_factor"] *= 1.0 + RIDGE_RUNOFF * w
+        result["drainage_rate"] *= 1.0 - RIDGE_DRAIN_GAIN * w
+    return result
+
+
+# Relief (TPI) effects, see apply_surface_modifiers
+TPI_FULL_M = 15.0         # |TPI| at which the effect is full
+HOLLOW_FLAT_DEG = 15.0    # a steep valley floor is a stream channel: water runs through
+RUNON_MAX = 0.4           # hollow: up to +40% water from the surrounding slopes
+HOLLOW_DRAIN_CUT = 0.5    # hollow: drainage up to 2x slower
+RIDGE_RUNOFF = 0.15       # ridge: up to −15% water (runs off)
+RIDGE_DRAIN_GAIN = 0.2    # ridge: drainage up to +20%
+
+
+def relief_wetness(tpi_m, terrain_slope_deg=None) -> float:
+    """−1 (ridge) … 0 (neutral / unknown) … +1 (flat hollow)."""
+    if tpi_m is None:
+        return 0.0
+    w = max(-1.0, min(1.0, -tpi_m / TPI_FULL_M))
+    if w > 0 and terrain_slope_deg is not None:
+        w *= 1.0 - min(1.0, terrain_slope_deg / HOLLOW_FLAT_DEG)
+    return round(w, 2)
 
 
 def _point_in_polygon(lat: float, lon: float, nodes: list) -> bool:
@@ -1203,7 +1249,7 @@ def _fetch_surface_and_forest_batch_net(lat_lon_pairs: list):
     lons = [lon for lat, lon in lat_lon_pairs]
     bbox = f"{min(lats)-0.01},{min(lons)-0.01},{max(lats)+0.01},{max(lons)+0.01}"
 
-    # Highway section: around:30 for each point (as in fetch_surface_types_batch)
+    # Highway section: around:30 for each point
     highway_clauses = "".join(
         f"way(around:30,{lat},{lon})[highway];"
         for lat, lon in lat_lon_pairs
@@ -1381,7 +1427,8 @@ out body geom;"""
 def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> list:
     """
     Compute the slope angle (degrees) for each point in sampled_points
-    from the track elevation profile within a ±500 m window along the path.
+    from the track elevation profile within a ±500 m window along the path
+    (least-squares gradient, robust to GPX elevation noise).
 
     all_gpx_points — [(lat, lon, elev), ...]
     sampled_points — [(lat, lon, elev, dist_km), ...]
@@ -1426,113 +1473,123 @@ def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> li
             slopes.append(0.0)
             continue
 
-        # Total absolute elevation change over the window (not the net difference)
-        total_elev_change = sum(abs(elevs[k+1] - elevs[k]) for k in range(len(elevs) - 1))
-        slope_ratio = total_elev_change / (total_dist_km * 1000.0)  # m/m
-        slope_angle = math.degrees(math.atan(slope_ratio))
-        slopes.append(round(slope_angle, 1))
+        # Least-squares gradient of elevation over distance. Summing |dz| between
+        # neighbouring points (as before) accumulated GPX elevation noise, so even flat
+        # roads got several degrees of "slope".
+        n = len(dists)
+        mx = sum(dists) / n
+        my = sum(elevs) / n
+        sxx = sum((x - mx) ** 2 for x in dists)
+        sxy = sum((x - mx) * (y - my) for x, y in zip(dists, elevs))
+        slope_ratio = abs(sxy / sxx) / 1000.0 if sxx > 0 else 0.0   # m per m
+        slopes.append(round(math.degrees(math.atan(slope_ratio)), 1))
 
     return slopes
 
 
 # Open-Meteo Elevation API (Copernicus DEM GLO-90, no key, up to 100 points per request).
 # api.open-elevation.com was used before, but it regularly returned 429 and hung.
-ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
+# Elevations: OpenTopoData public API, SRTM 30 m. Its limits are per request (100 locations,
+# 1 request/s, 1000/day), not per location. The Open-Meteo elevation API counted every
+# location against the same quota as the weather (a route took ~2000 of 5000/hour).
+ELEVATION_URL = "https://api.opentopodata.org/v1/srtm30m"
 ELEVATION_CHUNK = 100
+ELEVATION_MIN_INTERVAL_S = 1.1
+_elevation_last_call = 0.0
 
 
-def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
+def _fetch_elevations(locations: list) -> list:
+    """Elevations (m, None where unknown) for [(lat, lon), ...], in order."""
+    global _elevation_last_call
+    out = []
+    for i in range(0, len(locations), ELEVATION_CHUNK):
+        chunk = locations[i:i + ELEVATION_CHUNK]
+        wait = _elevation_last_call + ELEVATION_MIN_INTERVAL_S - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        resp = _http_get_retry(ELEVATION_URL, params={
+            "locations": "|".join(f"{la:.6f},{lo:.6f}" for la, lo in chunk),
+        }, timeout=30, max_retries=5)
+        _elevation_last_call = time.time()
+        res = resp.json().get("results") or []
+        if len(res) != len(chunk):
+            raise Exception(f"elevation: expected {len(chunk)} results, got {len(res)}")
+        out.extend(r.get("elevation") for r in res)
+    return out
+
+
+# Topographic position: point elevation minus the mean of a ring around it.
+# Negative — a hollow / valley floor that collects water from the slopes; positive — a ridge.
+TPI_RING_M = 250.0
+
+
+def _fetch_terrain_batch_net(lat_lon_pairs: list) -> list:
     """
-    Compute terrain (not track) aspect and slope for each point from the 90 m DEM
-    via the Open-Meteo Elevation API (free, no key).
+    Terrain around each point from the 30 m SRTM DEM (see _fetch_elevations):
+    7 elevations per point — the centre, +100 m north and east
+    (gradient → aspect and terrain slope) and a ring of 4 points at TPI_RING_M (N/E/S/W).
 
-    For each point requests 3 elevations: center, north +100 m, east +100 m.
-    LON_OFFSET is corrected for latitude: lon_offset = lat_offset / cos(lat),
-    so that both offsets are physically ~100 m regardless of latitude.
+      dz/dy = (elev_N − elev_C) / 100, dz/dx = (elev_E − elev_C) / 100   [m/m]
+      aspect        = atan2(−dz/dx, −dz/dy) mod 360   [°, downslope direction]; None if flat
+      terrain_slope = degrees(atan(|∇z|))             [°]
+      tpi           = elev_C − mean(ring)             [m]
 
-    From the elevation gradient:
-      dz/dy = (elev_N − elev_C) / 100   [m/m, northward]
-      dz/dx = (elev_E − elev_C) / 100   [m/m, eastward]
-      aspect         = atan2(−dz/dx, −dz/dy) mod 360   [°, downslope direction]
-      terrain_slope  = degrees(atan(sqrt(dz_dy²+dz_dx²)))  [°, terrain steepness]
-
-    Returns List[Optional[Tuple[float, float]]]:
-      (aspect_deg, terrain_slope_deg) — or None for flat/unavailable terrain.
-
-    terrain_slope_deg is used in apply_surface_modifiers as the weight for the
-    aspect factors (instead of the GPX along-track slope, which is 0 when
-    traversing along a horizontal contour).
-
-    On an API error — all-None (→ neutral factors, does not break the simulation).
+    The longitude offsets are divided by cos(lat), so all offsets are physically the same.
+    Returns [{"aspect", "slope", "tpi"} | None, ...]; on an API error — all None
+    (neutral factors, does not break the simulation).
     """
     if not lat_lon_pairs:
         return []
 
-    LAT_OFFSET = 0.0009   # ≈ 100 m in latitude (constant)
-
+    D100 = 100.0 / 111_320.0
+    DR = TPI_RING_M / 111_320.0
     locations = []
     for lat, lon in lat_lon_pairs:
-        # LON_OFFSET is recomputed for each point for its actual latitude
-        lon_offset = LAT_OFFSET / max(0.01, math.cos(math.radians(lat)))
-        locations.append({"latitude": lat,              "longitude": lon})
-        locations.append({"latitude": lat + LAT_OFFSET, "longitude": lon})
-        locations.append({"latitude": lat,              "longitude": lon + lon_offset})
+        kx = 1.0 / max(0.01, math.cos(math.radians(lat)))
+        locations += [
+            (lat, lon),
+            (lat + D100, lon), (lat, lon + D100 * kx),
+            (lat + DR, lon), (lat - DR, lon), (lat, lon + DR * kx), (lat, lon - DR * kx),
+        ]
+    per = 7
 
-    raw = []
     try:
-        for i in range(0, len(locations), ELEVATION_CHUNK):
-            chunk = locations[i:i + ELEVATION_CHUNK]
-            params = {
-                "latitude":  ",".join(f"{loc['latitude']:.6f}" for loc in chunk),
-                "longitude": ",".join(f"{loc['longitude']:.6f}" for loc in chunk),
-            }
-            resp = _http_get_retry(ELEVATION_URL, params=params, timeout=30, max_retries=4)
-            raw.extend({"elevation": e} for e in resp.json().get("elevation", []))
+        elev = _fetch_elevations(locations)
     except Exception as e:
-        logger.warning("fetch_aspect_batch: all attempts failed: %s", e)
+        logger.warning("fetch_terrain_batch: all attempts failed: %s", e)
         return [None] * len(lat_lon_pairs)
 
-    if len(raw) != len(locations):
-        logger.warning("fetch_aspect_batch: expected %d results, got %d",
-                       len(locations), len(raw))
+    if len(elev) != len(locations):
+        logger.warning("fetch_terrain_batch: expected %d results, got %d", len(locations), len(elev))
         return [None] * len(lat_lon_pairs)
 
     results = []
-    for i, (lat, lon) in enumerate(lat_lon_pairs):
-        ec = raw[i * 3]["elevation"]
-        en = raw[i * 3 + 1]["elevation"]
-        ee = raw[i * 3 + 2]["elevation"]
-
+    for i in range(len(lat_lon_pairs)):
+        ec, en, ee, *ring = elev[i * per:(i + 1) * per]
         if ec is None or en is None or ee is None:
             results.append(None)
             continue
-
-        # The longitude offset is chosen so that it is physically the same ~100 m
-        # (lon_offset × 111320 × cos(lat)); previously cos(lat) was forgotten here,
-        # overestimating the distance by ~35% at the latitude of Georgia.
-        horiz_m    = 100.0
-
-        dz_dy = (en - ec) / 100.0         # m/m northward (100 m fixed)
-        dz_dx = (ee - ec) / horiz_m       # m/m eastward (actual distance)
-
-        gradient_mag = math.sqrt(dz_dy ** 2 + dz_dx ** 2)
-
-        if gradient_mag < 1e-4:
-            results.append(None)   # flat terrain
-            continue
-
-        aspect        = math.degrees(math.atan2(-dz_dx, -dz_dy)) % 360
-        terrain_slope = math.degrees(math.atan(gradient_mag))
-        results.append((round(aspect, 1), round(terrain_slope, 1)))
+        dz_dy = (en - ec) / 100.0
+        dz_dx = (ee - ec) / 100.0
+        grad = math.hypot(dz_dx, dz_dy)
+        ring = [e for e in ring if e is not None]
+        results.append({
+            "aspect": round(math.degrees(math.atan2(-dz_dx, -dz_dy)) % 360, 1) if grad >= 1e-4 else None,
+            "slope":  round(math.degrees(math.atan(grad)), 1),
+            "tpi":    round(ec - sum(ring) / len(ring), 1) if len(ring) >= 3 else None,
+        })
 
     n_valid = sum(1 for r in results if r is not None)
-    logger.info("fetch_aspect_batch: %d/%d valid (aspect, slope)", n_valid, len(lat_lon_pairs))
+    logger.info("fetch_terrain_batch: %d/%d valid", n_valid, len(lat_lon_pairs))
     return results
 
 
 # ─────────────────────────── Static data cache ────────────────────────────────
 # Surface, forest and terrain along a route barely change, while Overpass and
 # Open-Elevation are regularly down. Successful responses are stored on disk keyed by a hash of the points.
+# The kind names carry a version: bump it when the way the cached values are derived changes.
+OSM_CACHE_KIND = "osm2"     # v2: distance to the way line, nearest road wins, tracktype
+TERRAIN_CACHE_KIND = "terrain"
 STATIC_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 STATIC_CACHE_TTL_DAYS = int(os.getenv("STATIC_CACHE_TTL_DAYS", "30"))
 
@@ -1569,7 +1626,7 @@ def _static_cache_put(kind: str, lat_lon_pairs: list, value) -> None:
 
 def fetch_surface_and_forest_batch(lat_lon_pairs: list):
     """Surfaces + forest canopy with a disk cache (see _fetch_surface_and_forest_batch_net)."""
-    cached = _static_cache_get("osm", lat_lon_pairs)
+    cached = _static_cache_get(OSM_CACHE_KIND, lat_lon_pairs)
     if cached is not None:
         logger.info("fetch_surface_and_forest_batch: cache hit (%d points)", len(lat_lon_pairs))
         return cached["surfaces"], cached["forest"]
@@ -1577,29 +1634,28 @@ def fetch_surface_and_forest_batch(lat_lon_pairs: list):
     surfaces, forest = _fetch_surface_and_forest_batch_net(lat_lon_pairs)
     if surfaces and all(s == "error" for s in surfaces):
         # Overpass unavailable — stale data is better than none
-        stale = _static_cache_get("osm", lat_lon_pairs, allow_stale=True)
+        stale = _static_cache_get(OSM_CACHE_KIND, lat_lon_pairs, allow_stale=True)
         if stale is not None:
             logger.warning("fetch_surface_and_forest_batch: Overpass unavailable, using stale cache")
             return stale["surfaces"], stale["forest"]
     elif surfaces:
-        _static_cache_put("osm", lat_lon_pairs, {"surfaces": surfaces, "forest": forest})
+        _static_cache_put(OSM_CACHE_KIND, lat_lon_pairs, {"surfaces": surfaces, "forest": forest})
     return surfaces, forest
 
 
-def fetch_aspect_batch(lat_lon_pairs: list) -> list:
-    """Terrain aspect and slope with a disk cache (see _fetch_aspect_batch_net)."""
-    cached = _static_cache_get("dem", lat_lon_pairs, allow_stale=True)  # terrain does not change
+def fetch_terrain_batch(lat_lon_pairs: list) -> list:
+    """Terrain aspect, slope and TPI with a permanent disk cache (see _fetch_terrain_batch_net)."""
+    cached = _static_cache_get(TERRAIN_CACHE_KIND, lat_lon_pairs, allow_stale=True)  # terrain does not change
     if cached is not None:
-        logger.info("fetch_aspect_batch: cache hit (%d points)", len(lat_lon_pairs))
-        return [tuple(r) if r is not None else None for r in cached]
-
+        logger.info("fetch_terrain_batch: cache hit (%d points)", len(lat_lon_pairs))
+        return cached
     try:
-        results = _fetch_aspect_batch_net(lat_lon_pairs)
+        results = _fetch_terrain_batch_net(lat_lon_pairs)
     except Exception as e:  # e.g. a non-JSON response from the service
-        logger.warning("fetch_aspect_batch: %s", e)
+        logger.warning("fetch_terrain_batch: %s", e)
         return [None] * len(lat_lon_pairs)
     if any(r is not None for r in results):
-        _static_cache_put("dem", lat_lon_pairs, results)
+        _static_cache_put(TERRAIN_CACHE_KIND, lat_lon_pairs, results)
     return results
 
 

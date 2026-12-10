@@ -24,7 +24,7 @@ from trail_moisture_v4 import (
     sample_points_by_distance,
     fetch_surface_and_forest_batch,
     fetch_weather_data_batch,
-    fetch_aspect_batch,
+    fetch_terrain_batch,
     fetch_clay_batch,
     soil_second_opinion,
     fetch_soil_reference_for,
@@ -140,9 +140,9 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
     await progress("Покрытие и лес по OSM", 0.15)
     surfaces, forest_flags = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
 
-    # Phase 1b: slope aspect from SRTM DEM (Open-Elevation, a single batch POST)
+    # Phase 1b: terrain around each point from the DEM: aspect, slope, hollows / ridges
     await progress("Склоны по рельефу", 0.35)
-    aspect_degs = await asyncio.to_thread(fetch_aspect_batch, lat_lon_pairs)
+    terrain = await asyncio.to_thread(fetch_terrain_batch, lat_lon_pairs)
     clay_pcts = await asyncio.to_thread(fetch_clay_batch, lat_lon_pairs)
 
     # Phase 2: weather for unpaved points only (one Open-Meteo request)
@@ -190,8 +190,8 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
         surface   = surfaces[idx]
         is_forest = forest_flags[idx] if idx < len(forest_flags) else False
         slope_deg = slope_degs[idx]   if idx < len(slope_degs)   else 0.0
-        _dem      = aspect_degs[idx]  if idx < len(aspect_degs)  else None
-        aspect_deg, terrain_slope_deg = _dem if _dem is not None else (None, None)
+        _dem      = (terrain[idx] if idx < len(terrain) else None) or {}
+        aspect_deg, terrain_slope_deg, tpi_m = _dem.get("aspect"), _dem.get("slope"), _dem.get("tpi")
         try:
             if surface == "error":
                 skipped_paved += 1
@@ -214,17 +214,19 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
                                                  slope_deg=slope_deg,
                                                  aspect_deg=aspect_deg,
                                                  terrain_slope_deg=terrain_slope_deg,
-                                                 clay_pct=clay_pcts[idx] if idx < len(clay_pcts) else None)
+                                                 clay_pct=clay_pcts[idx] if idx < len(clay_pcts) else None,
+                                                 tpi_m=tpi_m)
             state = simulate_moisture(weather, point_soil)
             status_label, status_key = state["status_label"], state["status_key"]
             logger.info(
                 "point km=%.1f surface=%s forest=%s slope=%.1f° aspect=%s "
-                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% "
+                "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% relief=%+.2f "
                 "moisture=%.2f capacity=%.2f idx=%.2f frost=%s snow_cover=%.1f → %s",
                 dist_km, surface, is_forest, slope_deg,
                 f"{aspect_deg:.0f}°" if aspect_deg is not None else "flat",
                 point_soil["capacity"], point_soil["desorptivity"],
                 point_soil["eto_factor"], point_soil["degree_day_factor"], point_soil["clay_pct"],
+                point_soil["relief_w"],
                 state["moisture"], state["capacity"], state["index"], state["phase"],
                 state["snow_cover"],
                 status_key,
@@ -256,6 +258,10 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
             point_info[idx]["moisture_pct"] = round(100 * state["index"])
             if point_soil["clay_known"]:
                 point_info[idx]["clay"] = round(point_soil["clay_pct"])
+            if point_soil["relief_w"] >= 0.4:
+                point_info[idx]["relief"] = "hollow"
+            elif point_soil["relief_w"] <= -0.4:
+                point_info[idx]["relief"] = "ridge"
             progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} → {status_label}")
         except Exception as e:
             errors += 1

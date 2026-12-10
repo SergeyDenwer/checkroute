@@ -2,8 +2,9 @@
 
 Predicts whether an unpaved route is rideable: a GPX file or a Komoot tour →
 ground condition at every checkpoint for today and the next 6 days (Open-Meteo
-weather, OSM surface and forest cover, SoilGrids clay, frost, cross-check
-against Open-Meteo's own soil-moisture model).
+weather, OSM surface / tracktype and forest cover, SoilGrids clay, terrain from
+SRTM 30 m via OpenTopoData — aspect, slope, hollows and ridges — frost,
+cross-check against Open-Meteo's own soil-moisture model).
 
 Clients: the iPhone app (repo `checkroute-ios`) and a Telegram Mini App
 (`webapp/`, served by this same server). The Telegram bot is retired; its

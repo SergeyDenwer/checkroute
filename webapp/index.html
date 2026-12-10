@@ -157,7 +157,7 @@ const STATUS_RU = { dry: "сухо", wet: "влажно", mud: "грязь", swa
 const SURFACE_RU = { ground: "грунт", dirt: "грунт", earth: "грунт", unpaved: "грунтовка",
   gravel: "гравий", fine_gravel: "мелкий гравий", compacted: "укатанное", grass: "трава",
   sand: "песок", mud: "грязь", asphalt: "асфальт", paved: "асфальт", concrete: "бетон",
-  sett: "брусчатка", rock: "камень", error: "нет данных OSM" };
+  sett: "брусчатка", rock: "камень", mixed: "смешанное", error: "нет данных OSM" };
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -301,6 +301,8 @@ function showPoint(latlng) {
   const bits = [`<b>км ${p.km.toFixed(1)}</b> · <span style="color:${COLORS[s]};font-weight:700">${STATUS_RU[s]}</span>`];
   const meta = [SURFACE_RU[p.surface] || p.surface];
   if (p.forest) meta.push("лес");
+  if (p.relief === "hollow") meta.push("низина");
+  else if (p.relief === "ridge") meta.push("гребень");
   if (p.slope >= 3) meta.push(`уклон ${p.slope}°`);
   if (p.clay != null) meta.push(`глина ${p.clay}%`);
   bits.push(`<span style="color:var(--hint)">${esc(meta.join(" · "))}</span>`);
