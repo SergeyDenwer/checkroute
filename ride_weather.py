@@ -88,6 +88,8 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
         "wind_from": math.degrees(math.atan2(wx, wy)) % 360 if (wx or wy) else None,
         "precip": hourly["precipitation"][ip],
         "snow": hourly["snowfall"][ip],
+        "cloud": lerp("cloud_cover"),                     # %
+        "pop": hourly.get("precipitation_probability", [None] * len(hourly["time"]))[ip],  # %
     }
 
 
@@ -125,6 +127,7 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
             "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
             "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "side": _r(side, 1),
             "brg": _r(brg, 0), "wind_cls": cls,
+            "cloud": _r(w["cloud"], 0), "pop": w["pop"],
         })
         out.append(row)
     return {"date": date, "start": start, "speed": speed_kmh,
@@ -153,6 +156,8 @@ def _summary(rows: list, speed: float) -> dict:
     wet = [r for r in known if (r.get("precip") or 0) >= RAIN_MMH]
     rain_mm = sum((r.get("precip") or 0) * s / speed for r, s in zip(rows, steps) if not r.get("beyond"))
     gusts = [r["gust"] for r in known if r.get("gust") is not None]
+    clouds = [r["cloud"] for r in known if r.get("cloud") is not None]
+    pops = [r["pop"] for r in known if r.get("pop") is not None]
     return {
         "temp_min": min(temps) if temps else None,
         "temp_max": max(temps) if temps else None,
@@ -166,5 +171,7 @@ def _summary(rows: list, speed: float) -> dict:
         "head_pct": share("head"), "tail_pct": share("tail"),
         "cross_pct": share("cross"), "calm_pct": share("calm"),
         "gust_max": max(gusts) if gusts else None,
+        "cloud_mean": round(sum(clouds) / len(clouds)) if clouds else None,
+        "pop_max": max(pops) if pops else None,
         "partial": len(known) < len(rows),      # part of the ride is beyond the forecast
     }
