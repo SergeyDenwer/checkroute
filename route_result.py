@@ -1,6 +1,6 @@
 """
-Результат расчёта маршрута: структуры данных, вердикт по доле грязи,
-грязные участки и тренд их просыхания. Используется pipeline и analysis_store.
+Route computation result: data structures, verdict from the mud share,
+muddy sections and their drying trend. Used by pipeline and analysis_store.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import List, Optional, Tuple
 BAD_STATUSES = {"mud", "swamp"}
 
 
-# ─────────────────────────────── Вердикт ─────────────────────────────────────
+# ─────────────────────────────── Verdict ─────────────────────────────────────
 
 @dataclass
 class ForecastRow:
@@ -36,8 +36,8 @@ class RouteCardData:
     forecast_rows:   List[ForecastRow] = field(default_factory=list)
     points_sampled:  int   = 0     # total sampled checkpoints
     points_analyzed: int   = 0     # after skipping paved ones
-    rain_now:        bool  = False  # идёт дождь прямо сейчас — скрыть шкалу/состояние
-    map_data:        Optional[object] = None  # RouteMapData: трек и состояние по дням
+    rain_now:        bool  = False  # raining right now — hide the gauge/state
+    map_data:        Optional[object] = None  # RouteMapData: track and per-day state
 
 
 def compute_condition_index(
@@ -47,20 +47,20 @@ def compute_condition_index(
     swamp_pct: float,
 ) -> int:
     """
-    Доля грязи и месива от длины грунтовки, 0–100 %.
-    Контрольные точки стоят равномерно, асфальт в знаменатель не входит:
-    10 км грязи на 100 км грунтовки — 10 %, 3 км грязи на 3 км — 100 %.
-    «Влажно» не учитываем: пачкается, но едется.
+    Share of mud and slop in the unpaved distance, 0–100 %.
+    Checkpoints are evenly spaced; asphalt is excluded from the denominator:
+    10 km of mud over 100 km unpaved — 10 %, 3 km of mud over 3 km — 100 %.
+    "Damp" is not counted: it gets you dirty but is still rideable.
     """
     return min(100, max(0, round(mud_pct + swamp_pct)))
 
 
-# Пороги вердикта по доле грязи, %. Меняются через env без перезапуска:
+# Verdict thresholds by mud share, %. Adjustable via env without a restart:
 # MUD_CAN_RIDE, MUD_PROBABLY_CAN, MUD_PROBABLY_CANNOT
 def verdict_from_ci(ci: int) -> tuple:
     """
-    Вердикт по доле грязи. Возвращает (emoji_text, level), level 1 (нельзя) … 4 (можно).
-    Пороги — стартовые, подбираются по реальным поездкам.
+    Verdict from the mud share. Returns (emoji_text, level), level 1 (no-go) … 4 (go).
+    The thresholds are initial values, to be tuned on real rides.
     """
     can      = int(os.getenv("MUD_CAN_RIDE",        "10"))
     prob_can = int(os.getenv("MUD_PROBABLY_CAN",    "25"))
@@ -71,61 +71,61 @@ def verdict_from_ci(ci: int) -> tuple:
     return                     "🔴 НЕЛЬЗЯ",          1
 
 
-# ─────────────────────────────── Трек по дням ────────────────────────────────
+# ─────────────────────────────── Per-day track ────────────────────────────────
 
 @dataclass
 class RouteMapData:
-    track:   List[Tuple[float, float]]          # все точки GPX (lat, lon)
-    points:  List[Tuple[float, str]]            # (dist_km, status_key) контрольных точек
-    step_km: float = 0.3                        # шаг контрольных точек
-    days:    List["MapDay"] = field(default_factory=list)  # сегодня + прогноз
-    info:    List[dict] = field(default_factory=list)      # по точкам: покрытие, лес, влажность
-    second_opinion: Optional[dict] = None                  # сверка с Open-Meteo (на сегодня)
-    rain_now: bool = False                                 # дождь в момент анализа
-    snow_now: bool = False                                 # снег (без дождя) в момент анализа
+    track:   List[Tuple[float, float]]          # all GPX points (lat, lon)
+    points:  List[Tuple[float, str]]            # (dist_km, status_key) of checkpoints
+    step_km: float = 0.3                        # checkpoint spacing
+    days:    List["MapDay"] = field(default_factory=list)  # today + forecast
+    info:    List[dict] = field(default_factory=list)      # per point: surface, forest, moisture
+    second_opinion: Optional[dict] = None                  # cross-check against Open-Meteo (for today)
+    rain_now: bool = False                                 # rain at the time of analysis
+    snow_now: bool = False                                 # snow (without rain) at the time of analysis
 
     def for_day(self, day: "MapDay") -> "RouteMapData":
-        """Те же трек и точки, но статусы на выбранный день."""
+        """Same track and points, but with statuses for the selected day."""
         return RouteMapData(self.track, [(d, st) for (d, _), st in zip(self.points, day.statuses)],
                             self.step_km)
 
 
 @dataclass
 class MapDay:
-    """Состояние трека на один день — для переключения карты по дням."""
+    """Track state for a single day — for switching the map between days."""
     date:     str                 # ISO, "2026-12-12"
     label:    str                 # "сегодня", "завтра", "сб 12.12"
-    level:    int                 # вердикт 0 (дождь) … 4 (можно)
-    statuses: List[str]           # статус каждой контрольной точки (по порядку)
-    rain_mm:  float = 0.0         # средние осадки по маршруту за день
-    moisture: List[Optional[int]] = field(default_factory=list)  # индекс влажности, % (None — асфальт/нет данных)
-    phases:   List[Optional[str]] = field(default_factory=list)  # мерзлота: None | "frozen" | "thaw"
-    # «мокрее, чем X% дней за 45 дн.» по точкам — общая шкала для сравнения моделей
-    our_rel:  List[Optional[int]] = field(default_factory=list)  # наша модель
-    om_rel:   List[Optional[int]] = field(default_factory=list)  # Open-Meteo (сетка ~10 км)
+    level:    int                 # verdict 0 (rain) … 4 (go)
+    statuses: List[str]           # status of each checkpoint (in order)
+    rain_mm:  float = 0.0         # mean daily precipitation along the route
+    moisture: List[Optional[int]] = field(default_factory=list)  # moisture index, % (None — asphalt/no data)
+    phases:   List[Optional[str]] = field(default_factory=list)  # frost: None | "frozen" | "thaw"
+    # per point "wetter than X% of days over 45 days" — a common scale for comparing models
+    our_rel:  List[Optional[int]] = field(default_factory=list)  # our model
+    om_rel:   List[Optional[int]] = field(default_factory=list)  # Open-Meteo (~10 km grid)
 
 
-# ─────────────────────────────── Грязные участки ─────────────────────────────
+# ─────────────────────────────── Muddy sections ─────────────────────────────
 
-# Нижняя граница «грязи» в % от ёмкости слоя (см. STATUS_THRESHOLDS в модели)
+# Lower bound of "mud" in % of layer capacity (see STATUS_THRESHOLDS in the model)
 MUD_FROM_PCT = 45
 
 
 @dataclass
 class StretchTrend:
-    moisture_pct: Optional[int]   # средняя влажность участка в выбранный день
-    dry_by: Optional[str]         # первый следующий день, когда участок станет суше «грязи»
+    moisture_pct: Optional[int]   # mean moisture of the section on the selected day
+    dry_by: Optional[str]         # first following day when the section becomes drier than "mud"
 
 
 def stretch_trend(data: "RouteMapData", day_idx: int, st: Stretch) -> StretchTrend:
-    """Средняя влажность точек участка (все проходы туда-обратно) в выбранный день
-    и первый следующий день, когда она опустится ниже границы «грязи»."""
+    """Mean moisture of the section's points (all out-and-back passes) on the selected day
+    and the first following day when it drops below the "mud" bound."""
     spans = [(p.start_km, p.end_km) for p in [st] + st.repeats]
     members = [i for i, (d, _) in enumerate(data.points)
                if any(a <= d <= b for a, b in spans)]
 
     def avg(day):
-        # Мёрзлые точки «сухие» только пока мороз — это не подсыхание
+        # Frozen points are "dry" only while the frost lasts — that is not drying out
         vals = [day.moisture[i] for i in members
                 if i < len(day.moisture) and day.moisture[i] is not None
                 and not (i < len(day.phases) and day.phases[i] == "frozen")]
@@ -147,7 +147,7 @@ class Stretch:
     end_km:   float
     worst:    str          # "mud" | "swamp"
     swamp_share: float = 0.0
-    # Тот же участок дороги, пройденный ещё раз (маршрут «туда-обратно»)
+    # The same stretch of road ridden again (an out-and-back route)
     repeats: List["Stretch"] = field(default_factory=list)
 
     @property
@@ -159,12 +159,12 @@ class Stretch:
         return (self.start_km + self.end_km) / 2
 
 
-MAX_GAP_KM = 0.5   # короткий чистый просвет внутри грязи участок не разрывает
+MAX_GAP_KM = 0.5   # a short clean gap inside mud does not split the section
 
 
 def _runs(points: List[Tuple[float, str]], step_km: float) -> List[Stretch]:
-    """Участки «грязь/месиво». Разрываются, если между грязными точками
-    больше MAX_GAP_KM чистой дороги (асфальт, сухо, нет данных)."""
+    """"Mud/slop" sections. Split when there is more than MAX_GAP_KM of clean road
+    (asphalt, dry, no data) between muddy points."""
     runs: List[Stretch] = []
     cur: List[Tuple[float, str]] = []
 
@@ -176,7 +176,7 @@ def _runs(points: List[Tuple[float, str]], step_km: float) -> List[Stretch]:
             runs.append(Stretch(start, end, "swamp" if swamp >= 0.5 else "mud", swamp))
             cur.clear()
 
-    clean = None   # (первая, последняя) дистанция чистых точек после последней грязной
+    clean = None   # (first, last) distance of clean points after the last muddy one
     for d, s in points:
         if s not in BAD_STATUSES:
             clean = (clean[0], d) if clean else (d, d)
@@ -190,8 +190,8 @@ def _runs(points: List[Tuple[float, str]], step_km: float) -> List[Stretch]:
 
 
 def bad_stretches(data: "RouteMapData", min_km: float = 0.5, limit: int = 3) -> List[Stretch]:
-    """Самые длинные грязные участки по убыванию длины. Участки, которые
-    физически лежат на одной дороге (туда и обратно), объединяются в один."""
+    """Longest muddy sections, sorted by length descending. Sections that
+    physically lie on the same road (out and back) are merged into one."""
     runs = [r for r in _runs(data.points, data.step_km) if r.length_km >= min_km]
     runs.sort(key=lambda r: (-r.length_km, -r.swamp_share))
 
@@ -223,7 +223,7 @@ def bad_stretches(data: "RouteMapData", min_km: float = 0.5, limit: int = 3) -> 
     return merged[:limit]
 
 
-# ─────────────────────────────── Геометрия ───────────────────────────────────
+# ─────────────────────────────── Geometry ───────────────────────────────────
 
 def _cumulative_km(track) -> List[float]:
     cum = [0.0]
@@ -239,8 +239,8 @@ def _haversine_km(a, b) -> float:
 
 
 def nearest_point_index(track, points) -> Tuple[List[float], List[int]]:
-    """Кумулятивная дистанция каждой точки трека и индекс ближайшей
-    (по дистанции вдоль трека) контрольной точки."""
+    """Cumulative distance of each track point and the index of the nearest
+    checkpoint (by distance along the track)."""
     cum = _cumulative_km(track)
     idx = []
     j = 0

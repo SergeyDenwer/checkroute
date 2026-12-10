@@ -1,8 +1,8 @@
 """
-Сессии приложения: после входа через Google сервер выдаёт свой токен.
+App sessions: after Google login the server issues its own token.
 
-Храним только sha256 токена (data/sessions.json), сам токен — в Keychain/SecureStore
-на телефоне. Срок — SESSION_DAYS с последнего использования.
+Only the token's sha256 is stored (data/sessions.json); the token itself lives in Keychain/SecureStore
+on the phone. Lifetime is SESSION_DAYS since last use.
 """
 
 import hashlib
@@ -15,7 +15,7 @@ import time
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 PATH = os.path.join(DATA_DIR, "sessions.json")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "180"))
-TOUCH_EVERY_S = 3600      # продлеваем не чаще раза в час, чтобы не писать файл на каждый запрос
+TOUCH_EVERY_S = 3600      # extend at most once an hour, to avoid writing the file on every request
 
 _lock = threading.Lock()
 

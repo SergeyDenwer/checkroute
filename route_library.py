@@ -1,14 +1,14 @@
-"""«Мои маршруты» — список GPX для сводки /batch.
+""""My routes" — the list of GPX tracks for the /batch summary.
 
-Хранится в DATA_DIR (по умолчанию data/ рядом с кодом — не кэш, не удалять):
+Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
   data/library.json         — [{id, name, gpx, komoot, added_at, last_aid, analyzed_at}, ...]
-  data/routes/<id>.gpx      — сами треки
+  data/routes/<id>.gpx      — the tracks themselves
 
-Пишут API и фоновые задачи (потоки), поэтому каждое изменение — под файловой
-блокировкой: прочитать → изменить → атомарно записать.
+Written by the API and background jobs (threads), so every change happens under a file
+lock: read → modify → write atomically.
 
-При первом запуске список заполняется из папки routes/ репозитория
-(+ ссылки Komoot из routes/routes.json).
+On first run the list is populated from the repository's routes/ folder
+(+ Komoot links from routes/routes.json).
 """
 
 import fcntl
@@ -29,7 +29,7 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.join(APP_DIR, "data"))
 LIB_PATH = os.path.join(DATA_DIR, "library.json")
 GPX_DIR = os.path.join(DATA_DIR, "routes")
 SEED_DIR = os.path.join(APP_DIR, "routes")
-# Копии присланных GPX по id анализа — чтобы «добавить в мои маршруты» работало после анализа
+# Copies of uploaded GPX files by analysis id, so "add to my routes" works after an analysis
 UPLOADS_DIR = os.path.join(APP_DIR, "cache", "uploads")
 MAX_UPLOADS = 200
 
@@ -63,7 +63,7 @@ def _write(items: list) -> None:
 
 
 def _seed() -> list:
-    """Первый запуск: маршруты из папки routes/ репозитория."""
+    """First run: routes from the repository's routes/ folder."""
     items = []
     if not os.path.isdir(SEED_DIR):
         return items
@@ -86,7 +86,7 @@ def _seed() -> list:
             "last_aid": None,
             "analyzed_at": None,
         })
-    logger.info("route_library: заполнено из routes/ — %d маршрутов", len(items))
+    logger.info("route_library: populated from routes/ — %d routes", len(items))
     return items
 
 
@@ -116,8 +116,8 @@ def gpx_path(rid: str) -> str:
 
 
 def add(name: str, src_gpx: str, komoot: str = "") -> dict:
-    """Добавить маршрут (копия GPX). Маршрут с тем же именем уже есть —
-    обновляем его трек, а не плодим дубль. Возвращает запись."""
+    """Add a route (a copy of the GPX). If a route with the same name already exists,
+    update its track instead of creating a duplicate. Returns the entry."""
     with _locked():
         items = _load_or_seed()
         same = next((r for r in items if komoot and r.get("komoot") == komoot), None) or \
@@ -164,7 +164,7 @@ def remove(rid: str) -> bool:
 
 
 def set_analysis(rid: str, aid: str) -> None:
-    """Запомнить последний анализ маршрута (для сводки и Mini App)."""
+    """Record the route's latest analysis (for the summary and the Mini App)."""
     with _locked():
         items = _load_or_seed()
         for r in items:
@@ -178,7 +178,7 @@ def find_by_aid(aid: str) -> Optional[dict]:
     return next((r for r in list_routes() if r.get("last_aid") == aid), None)
 
 
-# ── Копии присланных GPX ─────────────────────────────────────────────────────
+# ── Copies of uploaded GPX ─────────────────────────────────────────────────────
 
 def keep_upload(aid: str, src_gpx: str) -> None:
     os.makedirs(UPLOADS_DIR, exist_ok=True)

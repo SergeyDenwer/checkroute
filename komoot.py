@@ -1,9 +1,9 @@
 """
-Импорт тура Komoot по ссылке → GPX-файл.
+Import a Komoot tour from a link → GPX file.
 
-Работает для публичных туров и для ссылок «поделиться» с share_token
-(приватный тур, которым поделились ссылкой). Это неофициальный эндпоинт
-веб-версии Komoot: публичного API для сторонних приложений у них нет.
+Works for public tours and for share links with a share_token
+(a private tour shared via link). This is an unofficial endpoint of
+the Komoot web app: they have no public API for third-party apps.
 """
 
 import logging
@@ -21,11 +21,11 @@ _TOUR_RE = re.compile(r"/tour/(\d+)")
 
 
 class KomootError(Exception):
-    """Ошибка с текстом для пользователя."""
+    """Error carrying a user-facing message."""
 
 
 def parse_url(url: str) -> Tuple[str, Optional[str]]:
-    """(id тура, share_token | None) из ссылки komoot.com/…/tour/123?share_token=…"""
+    """(tour id, share_token | None) from a komoot.com/…/tour/123?share_token=… link"""
     u = urlparse(url.strip())
     if not u.netloc.endswith("komoot.com") and not u.netloc.endswith("komoot.de"):
         raise KomootError("Это не ссылка Komoot")

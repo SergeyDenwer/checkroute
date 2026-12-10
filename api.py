@@ -1,19 +1,19 @@
 """
-HTTP API бэкенда CheckRoute (приложение для iPhone + Telegram Mini App).
+HTTP API of the CheckRoute backend (iPhone app + Telegram Mini App).
 
     uvicorn api:app --host 127.0.0.1 --port 8787
 
-Вход:
-  • приложение — Google: POST /api/auth/google {id_token} → {token};
-    дальше заголовок Authorization: Bearer <token>
-  • Mini App — заголовок X-Telegram-Init-Data (подпись проверяется токеном бота)
+Login:
+  • app — Google: POST /api/auth/google {id_token} → {token};
+    then the header Authorization: Bearer <token>
+  • Mini App — header X-Telegram-Init-Data (signature verified with the bot token)
 
-Переменные окружения:
-  GOOGLE_CLIENT_IDS   — client id OAuth (iOS и др.) через запятую — допустимые aud
-  ALLOWED_EMAILS      — через запятую; вход через Google только для них
-  TELEGRAM_BOT_TOKEN  — для проверки initData Mini App (необязательно)
-  ALLOWED_USER_IDS    — Telegram id через запятую; если задано, пускаем только их
-  API_DEV_NO_AUTH=1   — отключить проверку (только для локальной отладки)
+Environment variables:
+  GOOGLE_CLIENT_IDS   — comma-separated OAuth client ids (iOS etc.) — accepted aud values
+  ALLOWED_EMAILS      — comma-separated; Google login is allowed only for these
+  TELEGRAM_BOT_TOKEN  — for verifying Mini App initData (optional)
+  ALLOWED_USER_IDS    — comma-separated Telegram ids; if set, only these are let in
+  API_DEV_NO_AUTH=1   — disable auth checks (local debugging only)
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ WEBAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
 
 
 def verify_init_data(init_data: str, bot_token: str, now: float | None = None) -> dict | None:
-    """Проверка подписи Telegram WebApp initData. Возвращает user или None.
+    """Verify the Telegram WebApp initData signature. Returns user or None.
     https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app"""
     if not init_data or not bot_token:
         return None
@@ -79,7 +79,7 @@ def verify_init_data(init_data: str, bot_token: str, now: float | None = None) -
 
 def require_user(authorization: str = Header(default=""),
                  x_telegram_init_data: str = Header(default="")) -> dict:
-    """Пользователь запроса: {"key": стабильный ключ, …}. key — для задач и пушей."""
+    """The request's user: {"key": stable key, …}. key is used for jobs and pushes."""
     if DEV_NO_AUTH:
         return {"key": "dev", "name": "dev"}
     if authorization.startswith("Bearer "):
@@ -92,10 +92,10 @@ def require_user(authorization: str = Header(default=""),
         raise HTTPException(status_code=401, detail="Нужно войти")
     uid = user.get("id")
     if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
-        logger.warning("Отказ в доступе: user id=%s (@%s)", uid, user.get("username", ""))
+        logger.warning("Access denied: user id=%s (@%s)", uid, user.get("username", ""))
         raise HTTPException(status_code=403, detail="Нет доступа")
     if not ALLOWED_USER_IDS:
-        logger.warning("Доступ без ограничений: user id=%s (@%s) — задай ALLOWED_USER_IDS",
+        logger.warning("Unrestricted access: user id=%s (@%s) — set ALLOWED_USER_IDS",
                        uid, user.get("username", ""))
     return {"key": f"tg:{uid}", "name": user.get("first_name", "")}
 
@@ -116,14 +116,14 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
     return JSONResponse(payload, headers={"Cache-Control": "private, max-age=3600"})
 
 
-# ── Вход ─────────────────────────────────────────────────────────────────────
+# ── Login ─────────────────────────────────────────────────────────────────────
 
 class GoogleLogin(BaseModel):
     id_token: str
 
 
 def verify_google_id_token(token: str) -> dict:
-    """Проверка ID-токена Google через tokeninfo (только при входе — потом своя сессия)."""
+    """Verify a Google ID token via tokeninfo (only at login — our own session afterwards)."""
     try:
         r = requests.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": token}, timeout=10)
     except requests.RequestException:
@@ -132,7 +132,7 @@ def verify_google_id_token(token: str) -> dict:
         raise HTTPException(status_code=401, detail="Недействительный вход Google")
     info = r.json()
     if info.get("aud") not in GOOGLE_CLIENT_IDS:
-        logger.warning("Google login: чужой aud %s", info.get("aud"))
+        logger.warning("Google login: foreign aud %s", info.get("aud"))
         raise HTTPException(status_code=401, detail="Недействительный вход Google")
     if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
         raise HTTPException(status_code=401, detail="Недействительный вход Google")
@@ -146,7 +146,7 @@ def auth_google(body: GoogleLogin):
     info = verify_google_id_token(body.id_token)
     email = info["email"].lower()
     if not ALLOWED_EMAILS or email not in ALLOWED_EMAILS:
-        logger.warning("Google login: отказ %s", email)
+        logger.warning("Google login: denied %s", email)
         raise HTTPException(status_code=403, detail="Нет доступа для этого аккаунта")
     token = sessions.create(email, info.get("name", ""))
     logger.info("Google login: %s", email)
@@ -165,7 +165,7 @@ def me(user: dict = Depends(require_user)):
     return {k: v for k, v in user.items() if k != "key"}
 
 
-# ── Пуши ─────────────────────────────────────────────────────────────────────
+# ── Push ─────────────────────────────────────────────────────────────────────
 
 class Device(BaseModel):
     token: str
@@ -185,7 +185,7 @@ def device_unregister(body: Device, user: dict = Depends(require_user)):
     return {"ok": True}
 
 
-# ── Анализ ───────────────────────────────────────────────────────────────────
+# ── Analysis ───────────────────────────────────────────────────────────────────
 
 class KomootImport(BaseModel):
     url: str
@@ -195,7 +195,7 @@ class KomootImport(BaseModel):
 
 @app.post("/api/analyze/komoot")
 def analyze_komoot(body: KomootImport, user: dict = Depends(require_user)):
-    """Тур Komoot по ссылке → фоновая задача анализа. Ответ — задача (см. /api/jobs/{id})."""
+    """Komoot tour link → background analysis job. Responds with the job (see /api/jobs/{id})."""
     try:
         tour = komoot.fetch_tour(body.url)
     except komoot.KomootError as e:
@@ -210,7 +210,7 @@ def analyze_komoot(body: KomootImport, user: dict = Depends(require_user)):
 @app.post("/api/analyze/gpx")
 def analyze_gpx(file: UploadFile = File(...), name: str = Form(""), save: bool = Form(False),
                 user: dict = Depends(require_user)):
-    """GPX-файл → фоновая задача анализа."""
+    """GPX file → background analysis job."""
     path = jobs.stash_upload(file.file)
     if os.path.getsize(path) > MAX_GPX_BYTES:
         os.unlink(path)
@@ -233,16 +233,16 @@ def job_status(job_id: str, user: dict = Depends(require_user)):
     return jobs.public(job)
 
 
-# ── Мои маршруты ─────────────────────────────────────────────────────────────
+# ── My routes ─────────────────────────────────────────────────────────────
 
 def _aware(ts: str | None) -> str | None:
-    """Время сервера без пояса → ISO с поясом, чтобы клиент показал его по-своему."""
+    """Naive server time → ISO with timezone, so the client can display it in its own zone."""
     return datetime.fromisoformat(ts).astimezone().isoformat() if ts else None
 
 
 @app.get("/api/library")
 def library(user: dict = Depends(require_user)):
-    """«Мои маршруты» с вердиктами по дням из последнего анализа."""
+    """"My routes" with per-day verdicts from the latest analysis."""
     items = []
     for r in route_library.list_routes():
         p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
@@ -267,7 +267,7 @@ class LibraryAdd(BaseModel):
 
 @app.post("/api/library")
 def library_add(body: LibraryAdd, user: dict = Depends(require_user)):
-    """Добавить в «мои маршруты» уже посчитанный GPX (по id анализа)."""
+    """Add an already analyzed GPX to "my routes" (by analysis id)."""
     payload = analysis_store.load(body.aid)
     path = route_library.upload_path(body.aid)
     if payload is None or not path:
@@ -309,7 +309,7 @@ class Refresh(BaseModel):
 
 @app.post("/api/library/refresh")
 def library_refresh(body: Refresh, user: dict = Depends(require_user)):
-    """Пересчитать устаревшие маршруты (или один) — фоновая задача."""
+    """Recompute stale routes (or a single one) — background job."""
     if body.route_id and route_library.get(body.route_id) is None:
         raise HTTPException(status_code=404, detail="Маршрут не найден")
     job = jobs.submit_refresh(user["key"], body.route_id, body.force)
@@ -321,5 +321,5 @@ def health():
     return {"ok": True}
 
 
-# Mini App — статическая страница; монтируем последней, чтобы /api/* имели приоритет
+# Mini App is a static page; mounted last so that /api/* take precedence
 app.mount("/", StaticFiles(directory=WEBAPP_DIR, html=True), name="webapp")

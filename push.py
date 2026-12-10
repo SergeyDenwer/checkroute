@@ -1,11 +1,11 @@
 """
-Пуши в приложение через Expo Push Service.
+Push notifications to the app via the Expo Push Service.
 
-Приложение (expo-notifications) получает ExponentPushToken[...] и регистрирует
-его через POST /api/devices. Отправка — один HTTP-запрос к Expo; доставку в
-APNs Expo делает сам (ключ APNs загружается в EAS, на сервере его нет).
+The app (expo-notifications) obtains an ExponentPushToken[...] and registers
+it via POST /api/devices. Sending is a single HTTP request to Expo; Expo handles
+delivery to APNs itself (the APNs key is uploaded to EAS, not stored on the server).
 
-Устройства — data/devices.json: [{token, user, added_at}].
+Devices are stored in data/devices.json: [{token, user, added_at}].
 """
 
 import json
@@ -53,7 +53,7 @@ def register(user: str, token: str) -> None:
         items.append({"token": token, "user": user,
                       "added_at": datetime.now().isoformat(timespec="seconds")})
         mine = [d for d in items if d["user"] == user]
-        if len(mine) > MAX_DEVICES_PER_USER:          # старые токены одного юзера выкидываем
+        if len(mine) > MAX_DEVICES_PER_USER:          # drop a user's oldest tokens
             drop = {d["token"] for d in mine[:-MAX_DEVICES_PER_USER]}
             items = [d for d in items if d["token"] not in drop]
         _save(items)
@@ -65,7 +65,7 @@ def unregister(token: str) -> None:
 
 
 def notify(user: str, title: str, body: str, data: dict = None) -> None:
-    """Отправить пуш на все устройства пользователя. Ошибки только логируем."""
+    """Send a push to all of the user's devices. Errors are only logged."""
     with _lock:
         tokens = [d["token"] for d in _load() if d["user"] == user]
     if not tokens:

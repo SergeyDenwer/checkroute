@@ -1,60 +1,65 @@
-# 🛤 CheckRoute — бэкенд
+# 🛤 CheckRoute — backend
 
-Считает, можно ли ехать по грунтовому маршруту: GPX или тур Komoot → состояние
-грунта по точкам на сегодня и 6 дней вперёд (погода Open-Meteo, покрытие и лес
-из OSM, глина SoilGrids, мерзлота, сверка с моделью почвы Open-Meteo).
+Predicts whether an unpaved route is rideable: a GPX file or a Komoot tour →
+ground condition at every checkpoint for today and the next 6 days (Open-Meteo
+weather, OSM surface and forest cover, SoilGrids clay, frost, cross-check
+against Open-Meteo's own soil-moisture model).
 
-Клиенты: приложение для iPhone (репозиторий `checkroute-ios`) и Telegram Mini App
-(`webapp/`, раздаётся этим же сервером). Telegram-бот снят, его копия хранится отдельно.
+Clients: the iPhone app (repo `checkroute-ios`) and a Telegram Mini App
+(`webapp/`, served by this same server). The Telegram bot is retired; its
+snapshot is kept separately.
 
-## Модули
+## Modules
 
-| файл | что |
+| file | purpose |
 |---|---|
-| `api.py` | FastAPI: вход, анализ, задачи, «мои маршруты», раздача Mini App |
-| `pipeline.py` | расчёт маршрута: `analyze_gpx(path, progress, name)` |
-| `trail_moisture_v4.py` | модель влажности, погода, OSM, мерзлота |
-| `jobs.py` | фоновые задачи (поток + свой event loop), пуш по готовности |
-| `komoot.py` | тур Komoot по ссылке → GPX |
-| `push.py` | пуши через Expo Push Service, `data/devices.json` |
-| `sessions.py` | сессии после входа через Google, `data/sessions.json` |
-| `route_result.py` | структуры результата, вердикт по доле грязи, грязные участки |
-| `soilgrids.py` | доля глины из SoilGrids (GeoTIFF) |
-| `route_library.py` | «мои маршруты», `data/library.json` + GPX |
-| `analysis_store.py` | сохранённые анализы, `cache/analyses/` |
+| `api.py` | FastAPI: login, analysis, jobs, saved routes, Mini App hosting |
+| `pipeline.py` | route analysis: `analyze_gpx(path, progress, name)` |
+| `trail_moisture_v4.py` | moisture model, weather, OSM, frost |
+| `jobs.py` | background jobs (thread + own event loop), push on completion |
+| `komoot.py` | Komoot tour link → GPX |
+| `push.py` | push via Expo Push Service, `data/devices.json` |
+| `sessions.py` | sessions after Google sign-in, `data/sessions.json` |
+| `route_result.py` | result structures, verdict from mud share, muddy stretches |
+| `soilgrids.py` | clay fraction from SoilGrids (GeoTIFF) |
+| `route_library.py` | saved routes ("Мои маршруты"), `data/library.json` + GPX |
+| `analysis_store.py` | stored analyses, `cache/analyses/` |
 
-`data/` — постоянные данные (не удалять), `cache/` — можно чистить.
+`data/` holds persistent data (never delete); `cache/` is disposable.
 
 ## API
 
-Все `/api/*`, кроме входа и health, требуют `Authorization: Bearer <token>`
-(приложение) или `X-Telegram-Init-Data` (Mini App).
+Every `/api/*` endpoint except login and health requires either
+`Authorization: Bearer <token>` (app) or `X-Telegram-Init-Data` (Mini App).
 
-| метод | путь | что |
+| method | path | what |
 |---|---|---|
 | POST | `/api/auth/google` `{id_token}` | → `{token, email, name}` |
-| POST | `/api/auth/logout` | отозвать токен |
-| GET | `/api/me` | кто я |
-| POST/DELETE | `/api/devices` `{token}` | Expo push-токен устройства |
-| POST | `/api/analyze/komoot` `{url, save=true, name?}` | → задача |
-| POST | `/api/analyze/gpx` multipart `file, name?, save?` | → задача |
-| GET | `/api/jobs`, `/api/jobs/{id}` | активные задачи / статус: `status, stage, progress, aid, route_id, error` |
-| GET | `/api/analyses/{aid}` | анализ целиком (дни, точки, участки, слои моделей) |
-| GET | `/api/library` | мои маршруты с вердиктами по дням, `fresh` |
-| POST | `/api/library` `{aid, name?}` | добавить посчитанный GPX |
-| PATCH | `/api/library/{id}` `{name}` | переименовать |
-| DELETE | `/api/library/{id}` | удалить |
-| POST | `/api/library/refresh` `{route_id?, force?}` | пересчитать устаревшие → задача |
+| POST | `/api/auth/logout` | revoke the token |
+| GET | `/api/me` | current user |
+| POST/DELETE | `/api/devices` `{token}` | device Expo push token |
+| POST | `/api/analyze/komoot` `{url, save=true, name?}` | → job |
+| POST | `/api/analyze/gpx` multipart `file, name?, save?` | → job |
+| GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
+| GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
+| GET | `/api/library` | saved routes with per-day verdicts, `fresh` |
+| POST | `/api/library` `{aid, name?}` | save an analysed GPX |
+| PATCH | `/api/library/{id}` `{name}` | rename |
+| DELETE | `/api/library/{id}` | delete |
+| POST | `/api/library/refresh` `{route_id?, force?}` | recompute stale routes → job |
 
-Задача: `queued → running → done | error`. Пока приложение открыто — опрашивает
-`/api/jobs/{id}`; по завершении сервер шлёт пуш (`data.job_id`, `data.aid`).
+Job lifecycle: `queued → running → done | error`. While the app is open it
+polls `/api/jobs/{id}`; on completion the server sends a push (`data.job_id`,
+`data.aid`).
 
-## Запуск
+User-facing texts (error `detail`s, job stages, push texts) are in Russian.
+
+## Running
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
 cp .env.example .env      # GOOGLE_CLIENT_IDS, ALLOWED_EMAILS
-./run_api.sh              # uvicorn api:app на 127.0.0.1:8787
+./run_api.sh              # uvicorn api:app on 127.0.0.1:8787
 ```
 
-Локально без входа: `API_DEV_NO_AUTH=1 venv/bin/uvicorn api:app --port 8799`.
+Locally without login: `API_DEV_NO_AUTH=1 venv/bin/uvicorn api:app --port 8799`.

@@ -40,7 +40,7 @@
     padding: 6px 0 calc(10px + env(safe-area-inset-bottom)); max-height: 58vh; display: flex;
     flex-direction: column; transition: transform .25s ease; }
   .sheet.collapsed .body { display: none; }
-  .sheet > * { flex-shrink: 0; }          /* сжимается только список — дни/вердикт/режимы нет */
+  .sheet > * { flex-shrink: 0; }          /* only the list shrinks — never the days/verdict/modes */
   .sheet > .body { flex: 1 1 auto; min-height: 0; }
   .handle { width: 40px; height: 5px; border-radius: 3px; background: var(--hint); opacity: .4;
     margin: 4px auto 8px; }
@@ -139,9 +139,9 @@ if (tg) { tg.ready(); tg.expand(); }
 
 const COLORS = { dry: "#34D399", wet: "#FBBF24", mud: "#F97316", swamp: "#EF4444",
                  paved: "#8C9199", nodata: "#CCCCCC" };
-// Режимы карты: наша разметка / Open-Meteo / где модели расходятся.
-// Обе модели сравниваем по общей шкале «мокрее, чем X% дней за 45 дн.» (у них разные единицы).
-const REL_BUCKETS = [   // для режима Open-Meteo: [верхняя граница, ключ, цвет, подпись]
+// Map modes: our model / Open-Meteo / where the two models disagree.
+// Both are compared on a shared scale "wetter than X% of the last 45 days" (their units differ).
+const REL_BUCKETS = [   // Open-Meteo mode: [upper bound, key, color, label]
   [25, "r0", "#D6B85A", "суше обычного"],
   [60, "r1", "#8FD3F0", "как обычно"],
   [85, "r2", "#4C8FD6", "мокрее обычного"],
@@ -149,7 +149,7 @@ const REL_BUCKETS = [   // для режима Open-Meteo: [верхняя гр�
 ];
 const DIFF = { wetter: ["#2563EB", "Open-Meteo мокрее"], drier: ["#F59E0B", "Open-Meteo суше"],
                same: ["#E5E7EB", "сходится"] };
-const DIFF_PCT = 30;    // как AGREE_PCT в trail_moisture_v4
+const DIFF_PCT = 30;    // same as AGREE_PCT in trail_moisture_v4
 const LEVEL_COLORS = { 4: "#34D399", 3: "#FBBF24", 2: "#F97316", 1: "#EF4444", 0: "#3EA1F4" };
 const LEVEL_EMOJI = { 4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧" };
 const STATUS_RU = { dry: "сухо", wet: "влажно", mud: "грязь", swamp: "месиво",
@@ -173,7 +173,7 @@ async function api(path, opts = {}) {
   return r.json();
 }
 
-// ── Карта ────────────────────────────────────────────────────────────────────
+// ── Map ──────────────────────────────────────────────────────────────────────
 const map = L.map("map", { zoomControl: false, attributionControl: true });
 L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
   subdomains: "abc", maxZoom: 17,
@@ -181,7 +181,7 @@ L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
 }).addTo(map);
 map.setView([41.7, 44.8], 9);
 
-let A = null;          // текущий анализ
+let A = null;          // current analysis
 let dayIdx = 0;
 let mode = ["om", "diff"].includes(params.get("mode")) ? params.get("mode") : "ours";  // ours | om | diff
 let layer = L.layerGroup().addTo(map);
@@ -223,7 +223,7 @@ function marker(latlng, html, cls, size, z) {
 
 const hasLayers = () => A && A.days.some(d => (d.om_rel || []).some(v => v != null));
 
-// Ключ цвета точки i в текущем режиме (асфальт и «нет данных» — как в нашей разметке)
+// Color key of point i in the current mode (paved and no-data look the same as in our model)
 function pointKey(day, i) {
   const s = day.statuses[i] || "nodata";
   if (mode === "ours" || s === "paved" || s === "nodata") return s;
@@ -250,7 +250,7 @@ function drawDay() {
 
   L.polyline(latlngs, { color: "#141414", weight: 10, opacity: .85, interactive: false }).addTo(layer);
 
-  // Участки одного статуса — одной линией
+  // One polyline per run of equal status
   let i = 0;
   while (i < A.track.length - 1) {
     const s = st(A.track[i]);
@@ -261,18 +261,18 @@ function drawDay() {
       dashArray: s === "nodata" ? "8 6" : null, lineCap: "round" }).addTo(layer);
     i = end > i ? end : i + 1;
   }
-  // Широкая невидимая линия поверх — чтобы было легко попасть пальцем
+  // Wide invisible line on top — an easy tap target
   L.polyline(latlngs, { color: "#000", opacity: 0, weight: 28 })
     .on("click", (e) => showPoint(e.latlng)).addTo(layer);
 
-  // Километры
+  // Kilometre markers
   const total = A.length_km;
   const step = total <= 40 ? 5 : total <= 120 ? 10 : 20;
   for (let km = step; km < total; km += step) {
     const p = pointAtKm(km);
     marker([p.lat, p.lon], km, "km", 24).addTo(layer);
   }
-  // Худшие участки (только в нашей разметке — номера ссылаются на список ниже)
+  // Worst stretches (our model only — the numbers refer to the list below)
   if (mode === "ours") day.stretches.forEach((s, n) => {
     const p = pointAtKm((s.start_km + s.end_km) / 2);
     marker([p.lat, p.lon], n + 1, "mk", 30, 1000)
@@ -280,7 +280,7 @@ function drawDay() {
         html: `<div class="mk" style="width:30px;height:30px;background:${COLORS[s.worst]}">${n + 1}</div>` }))
       .addTo(layer);
   });
-  // Старт / финиш
+  // Start / finish
   const first = A.track[0], last = A.track[A.track.length - 1];
   const dark = "background:#1a1a1a";
   if (hav(first, last) < 1) {
@@ -324,7 +324,7 @@ function zoomToStretch(s) {
   if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
 }
 
-// ── Нижняя панель ────────────────────────────────────────────────────────────
+// ── Bottom sheet ─────────────────────────────────────────────────────────────
 function renderSheet() {
   const day = A.days[dayIdx];
   $("days").innerHTML = A.days.map((d, i) => {
@@ -344,7 +344,7 @@ function renderSheet() {
   if (share("frozen_am")) notes.push(`🌅 только утром ${share("frozen_am")}%`);
   if (share("thaw")) notes.push(`🫠 оттаивает ${share("thaw")}%`);
   if (notes.length) note = [note, ...notes].filter(Boolean).join(" · ");
-  // Вторая модель — только если не согласна с нашей, и сразу что это значит
+  // Second model — only when it disagrees, with what that means
   const so = A.second_opinion;
   let soText = "";
   if (dayIdx === 0 && so && so.agree === false) {
@@ -376,7 +376,7 @@ function renderSheet() {
   $("body").innerHTML = html;
 }
 
-// Панель для режимов Open-Meteo / Разница: что видно на карте и как это читать
+// Panel for the Open-Meteo / Difference modes: what the map shows and how to read it
 function modelsBody(day) {
   const soil = day.statuses.map((s, i) => i).filter(i => !["paved", "nodata"].includes(day.statuses[i]));
   const keys = soil.map(i => pointKey(day, i)).filter(k => k !== "nodata");
@@ -427,14 +427,14 @@ $("body").addEventListener("click", (e) => {
 $("grip").addEventListener("click", () => $("sheet").classList.toggle("collapsed"));
 $("btnFit").addEventListener("click", fitAll);
 
-// ── Список маршрутов ─────────────────────────────────────────────────────────
+// ── Route list ───────────────────────────────────────────────────────────────
 function closeList() {
   $("list").classList.remove("open");
   if (tg) tg.BackButton.hide();
 }
 
 let listTab = "routes";
-let sortDate = null;     // по какому дню сортировать таблицу
+let sortDate = null;     // day the table is sorted by
 let LIB = [];
 
 async function openList(tab) {
@@ -468,7 +468,7 @@ function renderRecent(items) {
   }).join("");
 }
 
-// Таблица «мои маршруты × дни»: клетка — вердикт, тап — карта маршрута на этот день
+// "Saved routes × days" table: a cell is the verdict, tap opens the route map for that day
 function renderLibrary() {
   if (!LIB.length) {
     $("items").innerHTML = `<div class="empty">Список пуст. Пришли боту GPX и нажми «⭐ В мои маршруты».</div>`;
@@ -530,7 +530,7 @@ $("list").addEventListener("click", async (e) => {
 $("btnList").addEventListener("click", () => openList());
 if (tg) tg.BackButton.onClick(closeList);
 
-// ── Загрузка ─────────────────────────────────────────────────────────────────
+// ── Loading ──────────────────────────────────────────────────────────────────
 async function loadAnalysis(id, day) {
   try {
     A = await api(`/api/analyses/${encodeURIComponent(id)}`);
@@ -540,7 +540,7 @@ async function loadAnalysis(id, day) {
     return;
   }
   dayIdx = Math.min(Math.max(0, day || 0), A.days.length - 1);
-  if (!hasLayers()) mode = "ours";    // старые анализы — без слоёв Open-Meteo
+  if (!hasLayers()) mode = "ours";    // older analyses have no Open-Meteo layers
   const when = new Date(A.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   $("routeName").textContent = A.route_name;
   $("routeMeta").textContent = `${A.length_km.toFixed(1)} км · анализ ${when}`;

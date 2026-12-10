@@ -1,8 +1,8 @@
 """
-Хранилище результатов анализа маршрутов на диске (cache/analyses/<id>.json).
+On-disk store of route analysis results (cache/analyses/<id>.json).
 
-Пишут фоновые задачи (jobs.py), читает API — приложение и Mini App. JSON
-самодостаточен: трек, точки и состояние на каждый день, без пересчёта модели.
+Written by background jobs (jobs.py), read by the API — the app and the Mini App. The JSON
+is self-contained: track, points and per-day state, no model re-run needed.
 """
 from __future__ import annotations
 
@@ -19,13 +19,13 @@ logger = logging.getLogger(__name__)
 
 STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "analyses")
 MAX_STORED = int(os.getenv("MAX_STORED_ANALYSES", "200"))
-TRACK_MIN_STEP_KM = 0.015   # прореживание трека: точки не чаще ~15 м
+TRACK_MIN_STEP_KM = 0.015   # track thinning: points no closer than ~15 m
 
 VERDICT_LABELS = {0: "ДОЖДЬ", 1: "НЕЛЬЗЯ", 2: "СКОРЕЕ НЕЛЬЗЯ", 3: "СКОРЕЕ МОЖНО", 4: "МОЖНО"}
 
 
 def _thin_track(track, cum):
-    """Оставляем точки не чаще TRACK_MIN_STEP_KM (первую и последнюю — всегда)."""
+    """Keep points no closer than TRACK_MIN_STEP_KM apart (always keep the first and last)."""
     keep = [0]
     for i in range(1, len(track) - 1):
         if cum[i] - cum[keep[-1]] >= TRACK_MIN_STEP_KM:
@@ -49,13 +49,13 @@ def _stretch_json(st, trend=None) -> dict:
 
 
 def build_payload(route_name: str, card_data) -> dict:
-    """JSON-представление анализа из RouteCardData (с заполненным map_data)."""
+    """JSON representation of an analysis from RouteCardData (with map_data filled in)."""
     md: RouteMapData = card_data.map_data
     cum, idx = nearest_point_index(md.track, md.points)
     keep = _thin_track(md.track, cum)
     track = [[round(md.track[i][0], 6), round(md.track[i][1], 6), idx[i]] for i in keep]
 
-    # Координата каждой контрольной точки — ближайшая по дистанции точка трека
+    # Each checkpoint's coordinate is the track point nearest by distance
     point_coords = []
     k = 0
     for d, _ in md.points:
@@ -146,7 +146,7 @@ def _prune() -> None:
 
 
 def list_recent(limit: int = 30) -> List[dict]:
-    """Краткая сводка последних анализов для списка в Mini App."""
+    """Brief summary of recent analyses for the list in the Mini App."""
     out = []
     for path in _files_newest_first()[:limit]:
         try:

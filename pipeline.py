@@ -1,8 +1,8 @@
 """
-Расчёт маршрута: GPX → состояние грунта по точкам на сегодня и 6 дней вперёд.
+Route computation: GPX → per-point ground state for today and the next 6 days.
 
-analyze_gpx(path, progress, name) → (RouteCardData, None) | (None, текст ошибки)
-progress — async-колбэк (текст этапа, доля 0…1) для статуса в приложении.
+analyze_gpx(path, progress, name) → (RouteCardData, None) | (None, error text)
+progress — async callback (stage text, fraction 0…1) for the status shown in the app.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from route_result import (
 import analysis_store
 import route_library
 
-# Импортируем логику из v4
+# Import the logic from v4
 from trail_moisture_v4 import (
     parse_gpx,
     sample_points_by_distance,
@@ -47,7 +47,7 @@ from trail_moisture_v4 import (
 
 logger = logging.getLogger("checkroute.pipeline")
 
-# Анализ маршрута из «моих маршрутов» свежее этого считаем годным
+# An analysis of a route from "my routes" newer than this is considered valid
 REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "120"))
 
 VERDICT_LABELS = {
@@ -58,7 +58,7 @@ VERDICT_LABELS = {
     4: "МОЖНО",
 }
 
-# Порог осадков для статуса ДОЖДЬ в прогнозе (мм, среднее по точкам маршрута)
+# Precipitation threshold for the RAIN (ДОЖДЬ) status in the forecast (mm, mean over route points)
 RAIN_DAY_MM = float(os.getenv("RAIN_DAY_MM", "3"))
 
 
@@ -72,7 +72,7 @@ VERDICT_EMOJI = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
 
 
 def _day_level(ds: dict) -> int:
-    """Вердикт на день прогноза: 0 = дождь, 1…4 по доле грязи на грунтовке."""
+    """Verdict for a forecast day: 0 = rain, 1…4 by the mud share of unpaved distance."""
     if ds.get("avg_rain", 0) >= RAIN_DAY_MM:
         return 0
     ci = compute_condition_index(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
@@ -90,8 +90,8 @@ def _day_label(day, today) -> str:
 
 async def analyze_gpx(gpx_path: str, progress=None, route_name: str = ""):
     """
-    Анализ GPX.
-    Возвращает (RouteCardData, None) при успехе или (None, error_text) при ошибке.
+    Analyze a GPX.
+    Returns (RouteCardData, None) on success or (None, error_text) on failure.
     """
     try:
         return await _analyze_gpx(gpx_path, progress or _no_progress, route_name)
@@ -111,13 +111,13 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
 
     sampled = sample_points_by_distance(points, adaptive_sample_km(total_distance))
 
-    # Уклон для каждой точки из профиля высот GPX (ноль API-запросов)
+    # Slope for each point from the GPX elevation profile (zero API requests)
     slope_degs = compute_slopes_for_sampled(points, sampled)
 
     total = len(sampled)
     await progress(f"Анализирую {total} контрольных точек", 0.05)
 
-    # Иконки поверхностей для живого лога
+    # Surface icons for the live log
     _SURFACE_ICONS = {
         "asphalt": "🛣", "paved": "🛣", "concrete": "🛣",
         "gravel": "🪨", "fine_gravel": "🪨", "compacted": "🪨",
@@ -131,21 +131,21 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
     results = []
     errors = 0
     skipped_paved = 0
-    # Статус каждой контрольной точки для карты (включая асфальт и пропуски)
+    # Status of each checkpoint for the map (including asphalt and skipped ones)
     point_status = ["nodata"] * len(sampled)
 
     lat_lon_pairs = [(lat, lon) for lat, lon, elev, dist_km in sampled]
 
-    # Фаза 1а: покрытия + лесной полог — один запрос к Overpass вместо двух
+    # Phase 1a: surfaces + forest canopy — one Overpass request instead of two
     await progress("Покрытие и лес по OSM", 0.15)
     surfaces, forest_flags = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
 
-    # Фаза 1б: аспект склона из SRTM DEM (Open-Elevation, один батч POST)
+    # Phase 1b: slope aspect from SRTM DEM (Open-Elevation, a single batch POST)
     await progress("Склоны по рельефу", 0.35)
     aspect_degs = await asyncio.to_thread(fetch_aspect_batch, lat_lon_pairs)
     clay_pcts = await asyncio.to_thread(fetch_clay_batch, lat_lon_pairs)
 
-    # Фаза 2: погода только для грунтовых точек (один запрос к Open-Meteo)
+    # Phase 2: weather for unpaved points only (one Open-Meteo request)
     unpaved_indices = [
         i for i, s in enumerate(surfaces)
         if s not in PAVED_SURFACES and s != "error"
@@ -176,13 +176,13 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
         except Exception as e:
             logger.warning("Rain check error: %s", e)
 
-    # Данные точек для подсказок в Mini App
+    # Point data for tooltips in the Mini App
     point_info = [{"surface": surfaces[i] if i < len(surfaces) else "error",
                    "forest": bool(forest_flags[i]) if i < len(forest_flags) else False,
                    "slope": round(slope_degs[i], 1) if i < len(slope_degs) else 0.0}
                   for i in range(len(sampled))]
 
-    # Фаза 3: симуляция (чистые вычисления)
+    # Phase 3: simulation (pure computation)
     await progress("Считаю влажность", 0.8)
     progress_lines: list[str] = []
 
@@ -274,13 +274,13 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
     ci = compute_condition_index(dry_pct, wet_pct, mud_pct, swamp_pct)
     _, verdict_level = verdict_from_ci(ci)
 
-    # Если прямо сейчас или в ближайшие 2 часа идёт дождь — вердикт ДОЖДЬ
+    # If it is raining now or within the next 2 hours, the verdict is RAIN (ДОЖДЬ)
     if rain_now:
         verdict_level = 0
         logger.info("Rain now detected (%.2f mm/3h) — overriding verdict to ДОЖДЬ", rain_now_mm)
 
-    # Строим строки прогноза — 7 дней хронологически,
-    # и состояние каждой точки по дням для карты (сегодня + 6 дней)
+    # Build forecast rows — 7 days in chronological order,
+    # and each point's per-day state for the map (today + 6 days)
     forecast_rows = []
     forecast_info = forecast_trail_drying(results, verbose=False)
     soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results)
@@ -304,7 +304,7 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
                 break
             ds_date = datetime.strptime(ds["date"], "%Y-%m-%d").date()
             if ds_date <= today:
-                continue  # сегодня уже показан как текущий статус
+                continue  # today is already shown as the current status
             level = _day_level(ds)
             date_label = _day_label(ds_date, today)
 
@@ -358,8 +358,8 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
 
 
 def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
-    """Слои «наша модель / Open-Meteo» для Mini App: по каждой грунтовой точке и дню —
-    насколько мокрее обычного (процентиль за 45 дней) по каждой модели."""
+    """"Our model / Open-Meteo" layers for the Mini App: for each unpaved point and day,
+    how much wetter than usual (45-day percentile) according to each model."""
     for day in map_days:
         n = len(day.statuses)
         day.our_rel, day.om_rel = [None] * n, [None] * n
@@ -373,7 +373,7 @@ def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
 
 
 def is_fresh(route: dict, max_min: int = REUSE_MIN) -> bool:
-    """Анализ маршрута моложе max_min минут и начинается с сегодняшнего дня."""
+    """Whether the route's analysis is younger than max_min minutes and starts from today."""
     if not route.get("last_aid") or not route.get("analyzed_at"):
         return False
     age = datetime.now() - datetime.fromisoformat(route["analyzed_at"])
@@ -384,8 +384,8 @@ def is_fresh(route: dict, max_min: int = REUSE_MIN) -> bool:
 
 
 async def analyze_library_route(route: dict, progress=None) -> str:
-    """Посчитать маршрут из списка, сохранить анализ. Возвращает id анализа.
-    WeatherLimitError пробрасывается, остальные ошибки — RuntimeError."""
+    """Compute a route from the library and save the analysis. Returns the analysis id.
+    WeatherLimitError is propagated; other errors are raised as RuntimeError."""
     card, err = await _analyze_gpx(route_library.gpx_path(route["id"]), progress or _no_progress, route["name"])
     if err or card is None or card.map_data is None:
         raise RuntimeError(err or "нет данных")

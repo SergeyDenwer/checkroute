@@ -1,5 +1,5 @@
 #!/bin/bash
-# API + Mini App (FastAPI). Слушает только localhost — наружу через туннель.
+# API + Mini App (FastAPI). Listens on localhost only; exposed via the reverse proxy.
 cd "$(dirname "$0")"
 source venv/bin/activate
 set -a; source .env; set +a

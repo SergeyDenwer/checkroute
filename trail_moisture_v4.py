@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Модель влажности грунта вдоль маршрута (используется pipeline.py).
+Soil moisture model along a route (used by pipeline.py).
 
-GPX → контрольные точки → покрытие/лес (OSM), склоны (DEM), глина (SoilGrids),
-погода (Open-Meteo) → суточная симуляция влажности поверхностного слоя с
-мерзлотой → статус точки сегодня и прогноз на дни вперёд.
+GPX → control points → surface/forest (OSM), slopes (DEM), clay (SoilGrids),
+weather (Open-Meteo) → daily simulation of surface-layer moisture with
+frost → point status today and forecast for the days ahead.
 """
 
 import logging
@@ -26,20 +26,20 @@ SOIL_PARAMS = {
     "capacity": 15.0,
     "desorptivity": 3.5,
     "stage1_ratio": 0.5,
-    # Гравитационный дренаж: вода сверх полевой влагоёмкости (доля от capacity)
-    # уходит вглубь, drainage_rate — доля излишка за сутки. Без дренажа вода
-    # покидает слой только испарением, и зимой (ETo < 1 мм/день) грунт не сохнет.
+    # Gravity drainage: water above field capacity (fraction of capacity) percolates
+    # down; drainage_rate is the fraction of the excess per day. Without drainage, water
+    # leaves the layer only by evaporation, and in winter (ETo < 1 mm/day) the ground never dries.
     "field_capacity_ratio": 0.6,
     "drainage_rate": 0.5,
 }
 
-# Сколько дней истории погоды прогонять перед текущим днём (разгон модели).
-# Зимой испарение мало, и дожди трёхнедельной давности ещё сидят в грунте.
+# How many days of weather history to run before the current day (model spin-up).
+# In winter evaporation is low, and rain from three weeks ago is still in the ground.
 HISTORY_DAYS = 45
 
-# Границы статусов по индексу влажности (wetness_index, 0…1). Индекс — это
-# влажность слоя, пересчитанная так, что границы одинаковы для любой почвы:
-# реальные пороги зависят от текстуры (см. apply_texture).
+# Status boundaries by wetness index (wetness_index, 0…1). The index is the
+# layer moisture rescaled so that the boundaries are the same for any soil:
+# the real thresholds depend on texture (see apply_texture).
 STATUS_THRESHOLDS = [
     (0.20, "☀️ СУХО", "dry"),
     (0.45, "🟠 ВЛАЖНО", "wet"),
@@ -47,14 +47,14 @@ STATUS_THRESHOLDS = [
     (1.00, "💀 МЕСИВО", "swamp"),
 ]
 
-# ── Текстура почвы ────────────────────────────────────────────────────────────
-# Доля глины (SoilGrids, 0–5 см) задаёт полевую влагоёмкость (FC), скорость
-# дренажа, скорость высыхания и порог «непроезжаемо».
-#   Порог проходимости: θ ≤ 0.95·FC для песков … 0.85·FC для глин
-#   (Devine, Dahlke & O'Geen 2022, Soil & Tillage Research; правила лесозаготовок
-#   Зап. Австралии). Глине FC выше и до порога её доводит только испарение —
-#   дренаж останавливается выше (Dexter & Bird 2001).
-DEFAULT_CLAY_PCT = 25.0   # суглинок — если SoilGrids не знает точку
+# ── Soil texture ──────────────────────────────────────────────────────────────
+# Clay fraction (SoilGrids, 0–5 cm) sets field capacity (FC), drainage rate,
+# drying rate and the "impassable" threshold.
+#   Trafficability threshold: θ ≤ 0.95·FC for sands … 0.85·FC for clays
+#   (Devine, Dahlke & O'Geen 2022, Soil & Tillage Research; Western Australia
+#   logging rules). Clay has a higher FC, and only evaporation brings it down to the threshold —
+#   drainage stops above it (Dexter & Bird 2001).
+DEFAULT_CLAY_PCT = 25.0   # loam — if SoilGrids has no data for the point
 
 
 def _by_clay(clay: float, sandy: float, clayey: float, lo: float = 10.0, hi: float = 45.0) -> float:
@@ -63,7 +63,7 @@ def _by_clay(clay: float, sandy: float, clayey: float, lo: float = 10.0, hi: flo
 
 
 def apply_texture(soil_params: dict, clay_pct) -> dict:
-    """Параметры, зависящие от доли глины, %. None → суглинок по умолчанию."""
+    """Parameters that depend on clay fraction, %. None → default loam."""
     clay = clay_pct if clay_pct is not None else DEFAULT_CLAY_PCT
     return {
         **soil_params,
@@ -76,41 +76,41 @@ def apply_texture(soil_params: dict, clay_pct) -> dict:
     }
 
 
-# ── Мёрзлый грунт ─────────────────────────────────────────────────────────────
-# Глубина промерзания/оттаивания по упрощённому уравнению Стефана:
-#   z = K·√(n·DD), DD — сумма градусо-суток мороза (оттепели), n — коэффициент
-#   «воздух → поверхность» (снег изолирует). K≈5.6 см/√(°C·сут) для влажного
-#   суглинка, Стефан завышает — берём 4.
-# Правила проходимости — по FASST (Frankenstein & Koenig 2004, ERDC/CRREL SR-04-1):
-#   промёрзло ≥ несколько см и сверху не оттаяло → держит;
-#   оттаял тонкий слой поверх мерзлоты → худшая грязь: вода не уходит вниз.
+# ── Frozen ground ─────────────────────────────────────────────────────────────
+# Freeze/thaw depth from the simplified Stefan equation:
+#   z = K·√(n·DD), DD — sum of freezing (thawing) degree-days, n — the
+#   "air → surface" factor (snow insulates). K≈5.6 cm/√(°C·day) for moist
+#   loam; Stefan overestimates, so we use 4.
+# Trafficability rules follow FASST (Frankenstein & Koenig 2004, ERDC/CRREL SR-04-1):
+#   frozen ≥ a few cm and not thawed on top → holds;
+#   a thin layer thawed over frozen ground → the worst mud: water cannot drain down.
 FROST_K_CM = 4.0
-FROST_SOLID_CM = 3.0      # мерзлота держит велосипед
-THAW_WET_CM = 1.0         # оттаявший сверху слой уже пачкается
-SNOW_INSULATES_MM = 50.0  # снег глубже 5 см заметно изолирует грунт
+FROST_SOLID_CM = 3.0      # frozen ground supports a bike
+THAW_WET_CM = 1.0         # a thawed top layer is already muddy
+SNOW_INSULATES_MM = 50.0  # snow deeper than 5 cm noticeably insulates the ground
 
 
-DAY_THAW_TMAX = 1.0       # днём выше — верх мерзлоты к обеду оттаивает
+DAY_THAW_TMAX = 1.0       # above this by day, the top of the frozen layer thaws by midday
 
 
 def _update_frost(frost, temp_mean: float, snow_cover_mm: float, t_max: float = None):
-    """Шаг суток. frost = (F, T): накопленный мороз и оттепель, °C·сут.
-    Возвращает новый (F, T) и фазу:
-      None        — мерзлоты нет;
-      "frozen"    — промёрзло и днём не оттаивает — держит;
-      "frozen_am" — промёрзло, но днём выше +1 °C: утром держит, к обеду грязь;
-      "thaw"      — оттаял слой поверх мерзлоты — грязь, вода не уходит;
-      "snow"      — лежит снег глубже 5 см: статус по влажности грунта, отдельная пометка."""
+    """One daily step. frost = (F, T): accumulated frost and thaw, °C·day.
+    Returns the new (F, T) and the phase:
+      None        — no frozen ground;
+      "frozen"    — frozen and does not thaw by day — holds;
+      "frozen_am" — frozen, but above +1 °C by day: holds in the morning, mud by midday;
+      "thaw"      — a layer thawed over frozen ground — mud, water cannot drain;
+      "snow"      — snow deeper than 5 cm on the ground: status by soil moisture, with a separate flag."""
     F, T = frost
     snowy = snow_cover_mm > SNOW_INSULATES_MM
     if temp_mean < 0:
         dd = -temp_mean * (0.3 if snowy else 0.7)
-        refreeze = min(T, dd)          # сначала промерзает оттаявший верх
+        refreeze = min(T, dd)          # the thawed top refreezes first
         T -= refreeze
         F += dd - refreeze
     elif temp_mean > 0 and F > 0:
         T += temp_mean * (0.2 if snowy else 1.0)
-        if T >= F:                     # оттаяло на всю глубину промерзания
+        if T >= F:                     # thawed through the full frost depth
             F, T = 0.0, 0.0
     frost_cm = FROST_K_CM * math.sqrt(F)
     thaw_cm = FROST_K_CM * math.sqrt(T)
@@ -128,16 +128,16 @@ def _update_frost(frost, temp_mean: float, snow_cover_mm: float, t_max: float = 
 
 
 def wetness_index(moisture: float, capacity: float, soil_params: dict, phase=None) -> float:
-    """Влажность, приведённая к общей шкале статусов (0…1, границы 0.20/0.45/0.75).
+    """Moisture mapped onto the common status scale (0…1, boundaries 0.20/0.45/0.75).
 
-    Опорные точки в долях ёмкости слоя, FC — полевая влагоёмкость:
-      0.4·FC → 0.20 (суше — сухо), mud_from_fc·FC → 0.45 (начало грязи),
-      FC + 0.4·(1−FC) → 0.75 (вода стоит — месиво).
-    Мерзлота: «frozen» — твёрдо (не выше «сухо»); «thaw» и «frozen_am» —
-    не ниже грязи, если грунт не сухой (оценка на середину дня)."""
+    Knots as fractions of layer capacity, FC — field capacity:
+      0.4·FC → 0.20 (drier — dry), mud_from_fc·FC → 0.45 (onset of mud),
+      FC + 0.4·(1−FC) → 0.75 (standing water — swamp).
+    Frost: "frozen" — firm (no higher than "dry"); "thaw" and "frozen_am" —
+    no lower than mud unless the ground is dry (estimate for midday)."""
     r = moisture / capacity if capacity else 0.0
     if "mud_from_fc" not in soil_params:
-        idx = r                                     # старые параметры без текстуры
+        idx = r                                     # legacy params without texture
     else:
         fc = soil_params["field_capacity_ratio"]
         knots = [(0.0, 0.0), (0.4 * fc, 0.20), (soil_params["mud_from_fc"] * fc, 0.45),
@@ -155,7 +155,7 @@ def wetness_index(moisture: float, capacity: float, soil_params: dict, phase=Non
 
 
 def index_status(index: float):
-    """(label, key) статуса по индексу влажности."""
+    """Status (label, key) for a wetness index."""
     for threshold, label, key in STATUS_THRESHOLDS:
         if index < threshold:
             return label, key
@@ -163,8 +163,8 @@ def index_status(index: float):
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
-    """Расстояние между двумя точками в км (формула Haversine)"""
-    R = 6371  # радиус Земли в км
+    """Distance between two points in km (Haversine formula)"""
+    R = 6371  # Earth radius in km
     
     lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
     dlat = lat2 - lat1
@@ -177,7 +177,7 @@ def haversine_distance(lat1, lon1, lat2, lon2):
 
 
 def parse_gpx(gpx_file):
-    """Парсим GPX файл, возвращаем список точек [(lat, lon, elevation), ...]"""
+    """Parse a GPX file and return a list of points [(lat, lon, elevation), ...]"""
     with open(gpx_file, 'r') as f:
         gpx = gpxpy.parse(f)
     
@@ -187,13 +187,13 @@ def parse_gpx(gpx_file):
             for point in segment.points:
                 points.append((point.latitude, point.longitude, point.elevation or 0))
     
-    # Если нет треков, пробуем маршруты
+    # No tracks — try routes
     if not points:
         for route in gpx.routes:
             for point in route.points:
                 points.append((point.latitude, point.longitude, point.elevation or 0))
     
-    # Если нет маршрутов, пробуем waypoints
+    # No routes — try waypoints
     if not points:
         for point in gpx.waypoints:
             points.append((point.latitude, point.longitude, point.elevation or 0))
@@ -202,14 +202,14 @@ def parse_gpx(gpx_file):
 
 
 def adaptive_sample_km(total_km: float) -> float:
-    """Фиксированный шаг выборки 0.2 км для максимальной точности."""
+    """Fixed 0.2 km sampling step for maximum accuracy."""
     return 0.3
 
 
 def sample_points_by_distance(points, sample_km=5.0):
     """
-    Выбираем точки через каждые sample_km километров.
-    Возвращаем список (lat, lon, elevation, distance_km).
+    Pick points every sample_km kilometres.
+    Return a list of (lat, lon, elevation, distance_km).
     """
     if not points:
         return []
@@ -225,12 +225,12 @@ def sample_points_by_distance(points, sample_km=5.0):
         segment_dist = haversine_distance(lat1, lon1, lat2, lon2)
         cumulative_distance += segment_dist
         
-        # Если прошли ещё sample_km от последней точки
+        # Travelled another sample_km since the last sampled point
         if cumulative_distance - last_sample_distance >= sample_km:
             sampled.append((lat2, lon2, elev2, cumulative_distance))
             last_sample_distance = cumulative_distance
     
-    # Добавляем последнюю точку если она не слишком близко к предыдущей
+    # Add the last point unless it is too close to the previous one
     last_point = points[-1]
     if cumulative_distance - last_sample_distance > sample_km * 0.3:
         sampled.append((last_point[0], last_point[1], last_point[2], cumulative_distance))
@@ -238,12 +238,12 @@ def sample_points_by_distance(points, sample_km=5.0):
     return sampled
 
 
-# Покрытия, которые не имеют смысла анализировать (грязи там нет)
+# Surfaces not worth analysing (there is no mud on them)
 PAVED_SURFACES = {"asphalt", "paved", "concrete", "sett"}
 
 
 class WeatherLimitError(Exception):
-    """Open-Meteo исчерпал часовой/дневной лимит — повторять запросы бессмысленно."""
+    """Open-Meteo hourly/daily limit exhausted — retrying requests is pointless."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -261,7 +261,7 @@ class WeatherLimitError(Exception):
 
 
 def _raise_if_quota_exhausted(resp) -> None:
-    """429 от Open-Meteo с часовым/дневным лимитом → WeatherLimitError (минутный ретраим)."""
+    """429 from Open-Meteo with an hourly/daily limit → WeatherLimitError (the per-minute one is retried)."""
     try:
         reason = resp.json().get("reason", "")
     except ValueError:
@@ -273,10 +273,10 @@ def _raise_if_quota_exhausted(resp) -> None:
 
 def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
     """
-    GET-запрос с экспоненциальным backoff. Долбит до победного.
-    Ретраит на 429 / 503 / 504 / timeout / сетевые ошибки.
-    На не-ретраишных кодах (4xx кроме 429) сразу бросает исключение.
-    max_retries=10: суммарное ожидание до ~6 минут при цепочке неудач.
+    GET request with exponential backoff. Keeps hammering until it succeeds.
+    Retries on 429 / 503 / 504 / timeout / network errors.
+    On non-retryable codes (4xx other than 429) raises immediately.
+    max_retries=10: total wait up to ~6 minutes over a chain of failures.
     """
     for attempt in range(max_retries):
         try:
@@ -287,7 +287,7 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
                 _raise_if_quota_exhausted(resp)
             if resp.status_code in (429, 503, 504):
                 delay = min(base_delay * (2 ** attempt), 120)
-                logger.warning("GET %s HTTP %s, retry %d/%d через %ds",
+                logger.warning("GET %s HTTP %s, retry %d/%d in %ds",
                                url.split("?")[0], resp.status_code,
                                attempt + 1, max_retries, delay)
                 time.sleep(delay)
@@ -297,46 +297,46 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
             raise
         except requests.exceptions.Timeout:
             delay = min(base_delay * (2 ** attempt), 120)
-            logger.warning("GET %s timeout, retry %d/%d через %ds",
+            logger.warning("GET %s timeout, retry %d/%d in %ds",
                            url.split("?")[0], attempt + 1, max_retries, delay)
             time.sleep(delay)
         except Exception as e:
             if attempt < max_retries - 1:
                 delay = min(base_delay * (2 ** attempt), 120)
-                logger.warning("GET %s: %s, retry %d/%d через %ds",
+                logger.warning("GET %s: %s, retry %d/%d in %ds",
                                url.split("?")[0], e, attempt + 1, max_retries, delay)
                 time.sleep(delay)
             else:
                 raise
-    raise Exception(f"GET {url.split('?')[0]} не ответил за {max_retries} попыток")
+    raise Exception(f"GET {url.split('?')[0]} did not respond after {max_retries} attempts")
 
 
 def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cover, wet_index,
                   stage2_days, soil_params, *, wind_speed=None, frost_phase=None):
-    """Один шаг симуляции влажности (один день).
+    """One moisture simulation step (one day).
 
-    stage2_days — счётчик последовательных суток в Stage 2 (Philip's formula).
-    Сбрасывается в 0 при переходе обратно в Stage 1 или под снегом.
-    Источник: Philip (1957), Stroosnijder (1987).
-    DESORPTIVITY [мм/√день] верифицируем: суглинок 2–4, песок 5–8, глина 0.5–1.5.
+    stage2_days — counter of consecutive days in Stage 2 (Philip's formula).
+    Reset to 0 on returning to Stage 1 or under snow.
+    Source: Philip (1957), Stroosnijder (1987).
+    DESORPTIVITY [mm/√day] checked against: loam 2–4, sand 5–8, clay 0.5–1.5.
 
-    soil_params ключи (помимо базовых capacity/desorptivity/stage1_ratio):
-      eto_factor        — лесной полог × аспект-коэффициент испарения (по умолчанию 1.0)
-      rain_factor       — перехват осадков кронами (по умолчанию 1.0)
-      snow_factor       — доля талой воды, достигающей поверхности (по умолчанию 1.0)
-      degree_day_factor — степень-день таяния снега мм/°С/день (по умолчанию 3.0);
-                          модифицируется аспектом: юг→4.0, север→1.5 (Rango & Martinec 1995)
-      is_forest         — bool, для Stage 2 wind bonus (под пологом ветер не сушит)
+    soil_params keys (besides the base capacity/desorptivity/stage1_ratio):
+      eto_factor        — forest canopy × aspect evaporation factor (default 1.0)
+      rain_factor       — canopy interception of precipitation (default 1.0)
+      snow_factor       — fraction of meltwater reaching the surface (default 1.0)
+      degree_day_factor — snowmelt degree-day factor, mm/°C/day (default 3.0);
+                          adjusted by aspect: south→4.0, north→1.5 (Rango & Martinec 1995)
+      is_forest         — bool, for the Stage 2 wind bonus (wind does not dry under canopy)
 
-    wind_speed — скорость ветра м/с (wind_speed_10m_mean из Open-Meteo).
-    Используется ТОЛЬКО в Stage 2 на открытых (не лесных) точках: конвекция у
-    поверхности ускоряет испарение в первые дни Stage 2 (пока поверхность ещё влажная).
-    Stage 1 уже содержит ветер через ETO (Penman-Monteith), двойной счёт исключён.
-    Максимальный бонус 0.2 мм/день при ветре ≥8 м/с, только первые 5 суток Stage 2.
+    wind_speed — wind speed in m/s (wind_speed_10m_mean from Open-Meteo).
+    Used ONLY in Stage 2 at open (non-forest) points: near-surface convection
+    speeds up evaporation in the first days of Stage 2 (while the surface is still moist).
+    Stage 1 already includes wind via ETO (Penman-Monteith), so there is no double counting.
+    Maximum bonus 0.2 mm/day at wind ≥8 m/s, only for the first 5 days of Stage 2.
 
-    wet_index ∈ [0, 1] — экспоненциальная память о последних дождях.
-    После фикса Stage 2 (переход на stage2_days) wet_index НЕ участвует в расчёте
-    испарения. Вычисляется и сохраняется как диагностическая метрика (UI, логи).
+    wet_index ∈ [0, 1] — exponential memory of recent rain.
+    Since the Stage 2 fix (switch to stage2_days), wet_index does NOT take part in the
+    evaporation calculation. It is computed and kept as a diagnostic metric (UI, logs).
     """
     DESORPTIVITY      = soil_params["desorptivity"]
     CAPACITY          = soil_params["capacity"]
@@ -347,7 +347,7 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
     DEGREE_DAY_FACTOR = soil_params.get("degree_day_factor", 3.0)
     IS_FOREST         = soil_params.get("is_forest",         False)
 
-    # Перехват осадков пологом (лес: −20%)
+    # Canopy interception of precipitation (forest: −20%)
     rain = rain * RAIN_FACTOR
 
     snowfall_mm = snowfall_cm * 10
@@ -355,17 +355,17 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
 
     snow_cover += snowfall_mm
     if temp_mean > 0 and snow_cover > 0:
-        # Degree-day таяние: фактор модифицируется аспектом склона
-        # юг: 4.0 мм/°С/день, север: 1.5, восток/запад/равнина: 3.0
-        # Источник: Rango & Martinec (1995)
+        # Degree-day melt: the factor is adjusted by slope aspect
+        # south: 4.0 mm/°C/day, north: 1.5, east/west/flat: 3.0
+        # Source: Rango & Martinec (1995)
         melt_potential = temp_mean * DEGREE_DAY_FACTOR
-        snow_water     = snow_cover * 0.1   # SWE = 10% глубины снега
+        snow_water     = snow_cover * 0.1   # SWE = 10% of snow depth
         actual_melt    = min(snow_water, melt_potential)
         snow_cover    -= actual_melt * 10
         snow_cover     = max(0, snow_cover)
         water_input   += actual_melt * SNOW_FACTOR
 
-    # Плавное обновление wet_index
+    # Smooth wet_index update
     rain_signal = water_input / (water_input + 5.0) if water_input > 0 else 0.0
     wet_index = min(1.0, wet_index * 0.85 + rain_signal)
 
@@ -374,40 +374,40 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
         stage2_days = 0
 
     elif surface_moisture > STAGE1_THRESHOLD:
-        # Stage 1: испарение ограничено атмосферой (Penman-Monteith).
-        # ETO_FACTOR объединяет: лесной полог (0.35) × аспект (0.6–1.2).
-        # Ветер уже в ETO — двойной счёт не нужен.
+        # Stage 1: evaporation is atmosphere-limited (Penman-Monteith).
+        # ETO_FACTOR combines: forest canopy (0.35) × aspect (0.6–1.2).
+        # Wind is already in ETO — no double counting.
         evaporation = eto * 0.9 * ETO_FACTOR
         stage2_days = 0
 
     else:
-        # Stage 2: испарение ограничено почвенной диффузией (Philip 1957)
-        # dE(t) = S × (√t − √(t−1)), t — реальные сутки в Stage 2
+        # Stage 2: evaporation is limited by soil diffusion (Philip 1957)
+        # dE(t) = S × (√t − √(t−1)), t — actual days in Stage 2
         stage2_days += 1
         str_factor  = math.sqrt(stage2_days) - math.sqrt(stage2_days - 1)
         evaporation = DESORPTIVITY * str_factor
 
-        # Wind bonus Stage 2: ветер ускоряет конвективное испарение с влажной поверхности
-        # только на открытых точках (не лес), только первые 5 суток (поверхность ещё влажная)
-        # max +0.2 мм/день при ветре ≥8 м/с
+        # Stage 2 wind bonus: wind speeds up convective evaporation from a moist surface,
+        # only at open points (not forest), only for the first 5 days (surface still moist)
+        # max +0.2 mm/day at wind ≥8 m/s
         if not IS_FOREST and wind_speed is not None and wind_speed > 4.0 and stage2_days <= 5:
             wind_bonus  = 0.2 * min(1.0, (wind_speed - 4.0) / 4.0)
             evaporation = evaporation + wind_bonus
 
-        # Почва не может испарять больше, чем позволяет атмосфера (Ritchie 1972):
-        # Stage 2 ограничен потенциалом Stage 1. Без этого зимой (ETo 0.2–1 мм/день)
-        # формула Philip давала испарение в разы выше физически возможного.
+        # Soil cannot evaporate more than the atmosphere allows (Ritchie 1972):
+        # Stage 2 is capped by the Stage 1 potential. Without this, in winter (ETo 0.2–1 mm/day)
+        # Philip's formula gave evaporation several times higher than physically possible.
         evaporation = min(evaporation, eto * 0.9 * ETO_FACTOR)
 
     if frost_phase == "frozen":
-        evaporation *= 0.3   # со льда — только сублимация
+        evaporation *= 0.3   # from ice — sublimation only
 
     evaporation       = min(evaporation, surface_moisture)
     surface_moisture  = surface_moisture + water_input - evaporation
     surface_moisture  = max(0, min(surface_moisture, CAPACITY))
 
-    # Гравитационный дренаж излишка над полевой влагоёмкостью.
-    # Под мерзлотой воде некуда уходить — дренажа нет (под снегом грунт обычно талый).
+    # Gravity drainage of the excess above field capacity.
+    # Over frozen ground water has nowhere to go — no drainage (under snow the ground is usually unfrozen).
     field_capacity = CAPACITY * soil_params.get("field_capacity_ratio", 1.0)
     if frost_phase in (None, "snow") and surface_moisture > field_capacity:
         surface_moisture -= (surface_moisture - field_capacity) * soil_params.get("drainage_rate", 0.0)
@@ -416,7 +416,7 @@ def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cove
 
 
 def simulate_moisture(weather_data, soil_params):
-    """Симуляция влажности поверхностного слоя по историческим данным."""
+    """Simulate surface-layer moisture over historical data."""
     daily = weather_data["daily"]
     surface_moisture = 0.0
     snow_cover = 0.0
@@ -457,19 +457,19 @@ def simulate_moisture(weather_data, soil_params):
         "wet_index": wet_index,
         "snow_cover": snow_cover,
         "stage2_days": stage2_days,
-        # Последний день, уже учтённый в состоянии; прогноз начинается со следующего
+        # Last day already included in the state; the forecast starts from the next one
         "last_date": daily["time"][-1] if daily["time"] else None,
         "frost": frost,
         "phase": phase,
         "index": index,
-        "index_history": index_history,   # индекс по дням истории, для сверки с Open-Meteo
+        "index_history": index_history,   # index per history day, for comparison with Open-Meteo
         "status_label": status_label,
         "status_key": status_key,
     }
 
 
 def simulate_forecast(initial_state, forecast_data, soil_params):
-    """Симуляция с прогнозом погоды, возвращает результаты по дням."""
+    """Simulate over the weather forecast; returns per-day results."""
     daily = forecast_data["daily"]
     surface_moisture = initial_state["moisture"]
     snow_cover = initial_state.get("snow_cover", 0)
@@ -482,7 +482,7 @@ def simulate_forecast(initial_state, forecast_data, soil_params):
     results = []
 
     for i in range(len(daily["time"])):
-        # Дни, уже прогнанные по истории (обычно сегодня), не считаем повторно
+        # Skip days already run through history (usually today)
         if last_date is not None and daily["time"][i] <= last_date:
             continue
         temp_mean  = ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
@@ -515,17 +515,17 @@ def simulate_forecast(initial_state, forecast_data, soil_params):
     return results
 
 
-# Как OSM surface влияет на физику симуляции:
-# capacity_mult     — удержание воды относительно суглинка (dirt=1.0, ~35–45% VWC)
+# How the OSM surface affects the simulation physics:
+# capacity_mult     — water retention relative to loam (dirt=1.0, ~35–45% VWC)
 #                     gravel ~3–5% VWC → 0.15; sand ~10–25% VWC → 0.40
-#                     Источник: Cornell NRCCA, Oklahoma State Extension, IAEA TCS-30
-# desorptivity_mult — скорость высыхания Stage 2 (сорптивность Philip)
-#                     sand S≈4 мм·с⁻¹/², loam S≈1, clay S≈0.1; gravel free-draining
-#                     Источник: Leeds-Harrison et al. (1994), Youngs (1968)
-# snow_factor       — доля snow_cover, реально блокирующая испарение
+#                     Source: Cornell NRCCA, Oklahoma State Extension, IAEA TCS-30
+# desorptivity_mult — Stage 2 drying rate (Philip sorptivity)
+#                     sand S≈4 mm·s⁻¹/², loam S≈1, clay S≈0.1; gravel free-draining
+#                     Source: Leeds-Harrison et al. (1994), Youngs (1968)
+# snow_factor       — fraction of snow_cover that actually blocks evaporation
 #                     = 1 − runoff_coeff (Rational Method / USDA TR-55)
 #                     gravel C≈0.7 → snow_factor≈0.25; bare soil C≈0.35 → snow_factor≈0.75
-#                     Источник: USDA TR-55 Table 2-2a, California Water Boards
+#                     Source: USDA TR-55 Table 2-2a, California Water Boards
 SURFACE_SOIL_MODIFIERS = {
     "asphalt":      {"capacity_mult": 0.15, "desorptivity_mult": 4.0,  "snow_factor": 0.1},
     "paved":        {"capacity_mult": 0.15, "desorptivity_mult": 4.0,  "snow_factor": 0.1},
@@ -561,9 +561,9 @@ _PAVED_HIGHWAY_TYPES = {
 
 def _overpass_wait_for_slot(timeout: int = 60) -> bool:
     """
-    Проверяет статус Overpass API и ждёт освобождения слота.
-    Возвращает True если слот доступен или статус-страница недоступна (оптимистично).
-    Возвращает False только если сервер явно сообщает об ожидании и timeout истёк.
+    Check Overpass API status and wait for a free slot.
+    Returns True if a slot is available or the status page is unreachable (optimistic).
+    Returns False only if the server explicitly asks to wait and the timeout has expired.
     """
     deadline = time.time() + timeout
     consecutive_failures = 0
@@ -574,7 +574,7 @@ def _overpass_wait_for_slot(timeout: int = 60) -> bool:
                 consecutive_failures += 1
                 if consecutive_failures >= 3:
                     logger.warning(
-                        "Overpass status page недоступна (%d попыток, HTTP %s), продолжаем",
+                        "Overpass status page unavailable (%d attempts, HTTP %s), continuing",
                         consecutive_failures, resp.status_code,
                     )
                     return True
@@ -589,26 +589,26 @@ def _overpass_wait_for_slot(timeout: int = 60) -> bool:
                 try:
                     slot_time = datetime.fromisoformat(m.group(1).rstrip("Z"))
                     wait = max(0, (slot_time - datetime.utcnow()).total_seconds()) + 1
-                    logger.info("Overpass: слот через %.0fs, ждём...", wait)
+                    logger.info("Overpass: slot in %.0fs, waiting...", wait)
                     time.sleep(min(wait, deadline - time.time()))
                     continue
                 except ValueError:
                     pass
-            # Формат ответа неизвестен — продолжаем оптимистично
-            logger.warning("Overpass status нераспознан, продолжаем: %.150s", text[:150])
+            # Unknown response format — continue optimistically
+            logger.warning("Overpass status not recognised, continuing: %.150s", text[:150])
             return True
         except Exception as e:
             consecutive_failures += 1
             logger.warning("Overpass status check failed (%d): %s", consecutive_failures, e)
             if consecutive_failures >= 3:
-                logger.warning("Overpass status недоступен, продолжаем запрос")
+                logger.warning("Overpass status unavailable, proceeding with the request")
                 return True
             time.sleep(3)
     return False
 
 
 def _overpass_post(query: str, timeout: int) -> requests.Response:
-    """POST-запрос к Overpass; при ошибках сервера пробует резервные серверы."""
+    """POST request to Overpass; on server errors tries the fallback servers."""
     urls = [OVERPASS_URL] + OVERPASS_FALLBACK_URLS
     last_resp = None
     last_exc = None
@@ -617,25 +617,25 @@ def _overpass_post(query: str, timeout: int) -> requests.Response:
             resp = requests.post(url, data={"data": query}, timeout=timeout,
                                  headers=_OVERPASS_HEADERS)
             if resp.status_code == 200:
-                # Некоторые зеркала при поломке отдают 200 с HTML-страницей ошибки
-                # вместо JSON — считаем это отказом сервера и идём к следующему.
+                # Some mirrors, when broken, return 200 with an HTML error page
+                # instead of JSON — treat it as a server failure and move to the next one.
                 try:
                     resp.json()
                     return resp
                 except ValueError:
                     m = re.search(r"Error</strong>:\s*([^<]+)", resp.text)
                     reason = m.group(1).strip() if m else resp.text[:150]
-                    last_exc = ValueError(f"Overpass {url} вернул не JSON: {reason}")
-                    logger.warning("Overpass %s вернул 200, но не JSON (%s), пробуем следующий",
+                    last_exc = ValueError(f"Overpass {url} returned non-JSON: {reason}")
+                    logger.warning("Overpass %s returned 200 but not JSON (%s), trying the next one",
                                    url, reason)
                     continue
             if resp.status_code not in _OVERPASS_RETRY_CODES:
                 return resp
             last_resp = resp
-            logger.warning("Overpass %s вернул HTTP %s, пробуем следующий", url, resp.status_code)
+            logger.warning("Overpass %s returned HTTP %s, trying the next one", url, resp.status_code)
         except Exception as e:
             last_exc = e
-            logger.warning("Overpass %s недоступен: %s, пробуем следующий", url, e)
+            logger.warning("Overpass %s unavailable: %s, trying the next one", url, e)
     if last_resp is not None:
         return last_resp
     raise last_exc
@@ -643,8 +643,8 @@ def _overpass_post(query: str, timeout: int) -> requests.Response:
 
 def fetch_surface_types_batch(lat_lon_pairs: list) -> list:
     """
-    Один Overpass-запрос для всех точек разом (union around-queries).
-    Возвращает список поверхностей в том же порядке, что и входные точки.
+    A single Overpass query for all points at once (union of around-queries).
+    Returns a list of surfaces in the same order as the input points.
     """
     if not lat_lon_pairs:
         return []
@@ -697,7 +697,7 @@ def fetch_surface_types_batch(lat_lon_pairs: list) -> list:
 
 
 def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float) -> str:
-    """Определяет тип покрытия для точки по предзагруженным OSM way-элементам с геометрией."""
+    """Determine the surface type for a point from preloaded OSM ways with geometry."""
     nearby = []
     for el in ways:
         geom = el.get("geometry", [])
@@ -735,17 +735,17 @@ def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float)
     return "ground"
 
 
-# Точки трека идут через ~300 м, а осадки в моделях Open-Meteo считаются клетками
-# 7–11 км. Температура уточняется по высоте каждой координаты, поэтому группируем
-# не крупнее ~1 км (0.01°): осадки не теряются, рельеф по температуре сохраняется,
-# а запросов (и расход лимита Open-Meteo) в ~3 раза меньше.
+# Track points are ~300 m apart, while Open-Meteo models compute precipitation on
+# 7–11 km cells. Temperature is adjusted for the elevation of each coordinate, so we group
+# no coarser than ~1 km (0.01°): precipitation is not lost, terrain effects on temperature are kept,
+# and there are ~3x fewer requests (and less Open-Meteo quota used).
 WEATHER_CELL_DEG = 0.01
 
 
 def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
-    """Возвращает (представитель каждой ячейки, индекс ячейки для каждой точки).
-    Представитель — первая точка трека в ячейке, а не центр ячейки: так высота
-    (и поправка температуры) берётся на самом треке."""
+    """Return (a representative of each cell, the cell index for each point).
+    The representative is the first track point in the cell, not the cell centre: this way
+    the elevation (and the temperature correction) is taken on the track itself."""
     cells, cell_of, index = [], {}, []
     for lat, lon in lat_lon_pairs:
         key = (round(lat / cell_deg), round(lon / cell_deg))
@@ -756,8 +756,8 @@ def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
     return cells, index
 
 
-# Погода по ячейкам кэшируется на диске: пересекающиеся маршруты и повторный
-# /batch в течение нескольких часов не тратят запросы к Open-Meteo.
+# Per-cell weather is cached on disk: overlapping routes and a repeated
+# /batch within a few hours do not spend Open-Meteo requests.
 WEATHER_CACHE_TTL_S = int(os.getenv("WEATHER_CACHE_TTL_MIN", "120")) * 60
 
 
@@ -767,7 +767,7 @@ def _weather_cache_file(kind: str, lat: float, lon: float, days: int) -> str:
 
 
 def _cached_by_cell(kind: str, cells: list, days: int, fetch_net) -> list:
-    """Данные по ячейкам: свежие из кэша, остальные одним запросом."""
+    """Per-cell data: fresh entries from the cache, the rest in a single request."""
     import time as _time
     out = [None] * len(cells)
     missing = []
@@ -778,7 +778,7 @@ def _cached_by_cell(kind: str, cells: list, days: int, fetch_net) -> list:
             if _time.time() - os.path.getmtime(path) < WEATHER_CACHE_TTL_S:
                 with open(path, encoding="utf-8") as f:
                     cached = json.load(f)
-                if cached.get("_day") == today:      # не тянуть вчерашний день через полночь
+                if cached.get("_day") == today:      # don't carry yesterday's data past midnight
                     out[i] = cached["data"]
                     continue
         except (OSError, ValueError, KeyError):
@@ -797,19 +797,19 @@ def _cached_by_cell(kind: str, cells: list, days: int, fetch_net) -> list:
                 os.replace(tmp, path)
             except OSError as e:
                 logger.warning("weather cache write failed: %s", e)
-    logger.info("weather %s: %d ячеек, из кэша %d", kind, len(cells), len(cells) - len(missing))
+    logger.info("weather %s: %d cells, %d from cache", kind, len(cells), len(cells) - len(missing))
     return out
 
 
 def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = 14) -> list:
-    """История погоды для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
+    """Weather history for points; one request per ~1 km cell (see WEATHER_CELL_DEG)."""
     cells, index = _group_by_cell(lat_lon_pairs)
     data = _cached_by_cell("archive", cells, days_back, _fetch_weather_data_batch_net)
     return [data[i] for i in index]
 
 
 def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
-    """Прогноз для точек; один запрос на ячейку ~1 км (см. WEATHER_CELL_DEG)."""
+    """Forecast for points; one request per ~1 km cell (see WEATHER_CELL_DEG)."""
     cells, index = _group_by_cell(lat_lon_pairs)
     data = _cached_by_cell("forecast", cells, days_ahead, _fetch_forecast_batch_net)
     return [data[i] for i in index]
@@ -817,8 +817,8 @@ def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
 
 def _fetch_weather_data_batch_net(lat_lon_pairs: list, days_back: int = 14) -> list:
     """
-    Open-Meteo archive API: один запрос для всех точек (CSV координаты).
-    Возвращает список weather-dict'ов в том же порядке.
+    Open-Meteo archive API: one request for all points (CSV coordinates).
+    Returns a list of weather dicts in the same order.
     """
     if not lat_lon_pairs:
         return []
@@ -849,8 +849,8 @@ def _fetch_weather_data_batch_net(lat_lon_pairs: list, days_back: int = 14) -> l
 
 def _fetch_forecast_batch_net(lat_lon_pairs: list, days_ahead: int = 16) -> list:
     """
-    Open-Meteo forecast API: один запрос для всех точек (CSV координаты).
-    Возвращает список forecast-dict'ов в том же порядке.
+    Open-Meteo forecast API: one request for all points (CSV coordinates).
+    Returns a list of forecast dicts in the same order.
     """
     if not lat_lon_pairs:
         return []
@@ -875,15 +875,15 @@ def _fetch_forecast_batch_net(lat_lon_pairs: list, days_ahead: int = 16) -> list
     return data if isinstance(data, list) else [data]
 
 
-# ── Второе мнение: влажность почвы из модели Open-Meteo ──────────────────────
-# Модели погоды (ICON/ECMWF/GFS) считают влажность почвы сами, на сетке ~10 км.
-# Абсолютные значения у них свои, поэтому сравниваем не м³/м³ с нашим индексом,
-# а «насколько сегодня мокро относительно последних 45 дней» — процентиль.
+# ── Second opinion: soil moisture from the Open-Meteo model ───────────────────
+# Weather models (ICON/ECMWF/GFS) compute soil moisture themselves, on a ~10 km grid.
+# Their absolute values are on their own scale, so we don't compare m³/m³ with our index
+# but "how wet today is relative to the last 45 days" — a percentile.
 SOIL_REF_CELL_DEG = 0.1
 
 
 def _percentile_of_last(values: list):
-    """Доля предыдущих значений, которые ниже последнего, % (None — мало данных)."""
+    """Share of previous values below the last one, % (None — too little data)."""
     vals = [v for v in values if v is not None]
     if len(vals) < 10:
         return None
@@ -893,9 +893,9 @@ def _percentile_of_last(values: list):
 
 def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS,
                          days_ahead: int = 7) -> list:
-    """По точкам: {"by_date": {дата: средняя за сутки влажность слоя 1–3 см, м³/м³},
-    "today": дата «сегодня» по поясу точки, "soil_t_min_today": мин. t почвы на 6 см
-    сегодня} (или None). История — days_back дней, прогноз — days_ahead дней."""
+    """Per point: {"by_date": {date: daily mean moisture of the 1–3 cm layer, m³/m³},
+    "today": the "today" date in the point's time zone, "soil_t_min_today": min soil t at 6 cm
+    today} (or None). History — days_back days, forecast — days_ahead days."""
     if not lat_lon_pairs:
         return []
     cells, index = _group_by_cell(lat_lon_pairs, SOIL_REF_CELL_DEG)
@@ -917,7 +917,7 @@ def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS,
         h = d.get("hourly") or {}
         by_day = defaultdict(list)
         times = h.get("time") or []
-        # «сегодня» — по поясу точки (сервер может быть в другом)
+        # "today" in the point's time zone (the server may be in a different one)
         today = (datetime.utcnow() + timedelta(seconds=d.get("utc_offset_seconds", 0))).date().isoformat()
         temps_today = []
         for t, m, temp in zip(times, h.get("soil_moisture_1_to_3cm") or [],
@@ -935,8 +935,8 @@ def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS,
 
 
 def relative_wetness(value, past: list):
-    """Насколько value мокрее прошлых значений: доля прошлых дней, которые суше, %.
-    Единая шкала для нашей модели и Open-Meteo (у них разные абсолютные единицы)."""
+    """How much wetter value is than past values: share of past days that were drier, %.
+    A common scale for our model and Open-Meteo (their absolute units differ)."""
     past = [v for v in past if v is not None]
     if value is None or len(past) < 10:
         return None
@@ -944,7 +944,7 @@ def relative_wetness(value, past: list):
 
 
 def om_relative(ref, date: str):
-    """Относительная влажность Open-Meteo для точки на дату (сравнение с историей до сегодня)."""
+    """Open-Meteo relative wetness for a point on a date (compared with history up to today)."""
     if not ref:
         return None
     past = [v for k, v in ref["by_date"].items() if k < ref["today"]]
@@ -952,30 +952,30 @@ def om_relative(ref, date: str):
 
 
 def our_relative(index_history: list, index_value):
-    """То же для нашей модели: индекс дня против истории индекса (без сегодня)."""
+    """Same for our model: the day's index against the index history (excluding today)."""
     if not index_history:
         return None
     return relative_wetness(index_value, index_history[:-1])
 
 
 def fetch_soil_reference_for(results: list) -> list:
-    """Open-Meteo по грунтовым точкам results (тот же порядок); None, если не вышло."""
+    """Open-Meteo data for the unpaved points of results (same order); None on failure."""
     try:
         return fetch_soil_reference([(r["lat"], r["lon"]) for r in results])
     except WeatherLimitError:
-        return None   # не ради второго мнения тратить последние запросы
+        return None   # not worth spending the last requests on a second opinion
     except Exception as e:
         logger.warning("soil reference: %s", e)
         return None
 
 
-AGREE_PCT = 30   # расхождение моделей больше этого — «не сходится»
+AGREE_PCT = 30   # model divergence above this means "disagree"
 
 
 def soil_second_opinion(results: list, ref: list = None):
-    """Сверка нашего состояния с моделью почвы Open-Meteo по грунтовым точкам на сегодня.
-    ref — результат fetch_soil_reference_for(results) (если None — запросит сам).
-    Возвращает {"om_pct", "our_pct", "soil_t_min", "agree", "text"} или None."""
+    """Compare today's state with the Open-Meteo soil model over the unpaved points.
+    ref — result of fetch_soil_reference_for(results) (if None, it is fetched here).
+    Returns {"om_pct", "our_pct", "soil_t_min", "agree", "text"} or None."""
     if ref is None:
         ref = fetch_soil_reference_for(results)
     if not ref:
@@ -1008,10 +1008,10 @@ def soil_second_opinion(results: list, ref: list = None):
 def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
                              snow_threshold_cm: float = 0.1) -> tuple:
     """
-    Идут ли осадки прямо сейчас или в ближайшие 2 часа (текущий час + 2 следующих).
-    Один батч-запрос к Open-Meteo forecast (hourly). Дождь и снег считаем раздельно:
-    в precipitation входит и снег, а снег при минусе грунт не размачивает.
-    Возвращает (is_raining, rain_mm, is_snowing, snow_cm) — средние по точкам за 3 часа.
+    Is it precipitating right now or in the next 2 hours (current hour + the next 2).
+    One batch request to the Open-Meteo forecast (hourly). Rain and snow are counted separately:
+    precipitation includes snow, and snow below freezing does not soak the ground.
+    Returns (is_raining, rain_mm, is_snowing, snow_cm) — averages over points for 3 hours.
     """
     if not lat_lon_pairs:
         return False, 0.0, False, 0.0
@@ -1022,7 +1022,7 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
         "latitude":  ",".join(str(lat) for lat, lon in lat_lon_pairs),
         "longitude": ",".join(str(lon) for lat, lon in lat_lon_pairs),
         "hourly":    "rain,showers,snowfall",
-        "past_days": 1,       # сервер и маршрут могут быть в разных поясах — текущий час точно найдётся
+        "past_days": 1,       # server and route may be in different time zones — ensures the current hour is present
         "forecast_days": 2,
         "timezone":  "auto",
     }
@@ -1039,7 +1039,7 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
         for point_data in data:
             hourly = point_data.get("hourly", {})
             times = hourly.get("time", [])
-            # время в ответе — местное для точки; текущий час считаем по её смещению от UTC
+            # times in the response are local to the point; find the current hour via its UTC offset
             local_now = now_utc + timedelta(seconds=point_data.get("utc_offset_seconds", 0))
             try:
                 cur_idx = times.index(local_now.strftime("%Y-%m-%dT%H:00"))
@@ -1078,54 +1078,54 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
                             terrain_slope_deg: float = None,
                             clay_pct: float = None) -> dict:
     """
-    Возвращает копию soil_params, скорректированную под тип покрытия,
-    растительный полог, уклон и аспект склона.
+    Return a copy of soil_params adjusted for the surface type,
+    vegetation canopy, slope and slope aspect.
 
-    is_forest — точка находится в лесу (OSM natural=wood / landuse=forest).
-    Источники: Horton (1919), Zinke (1967), Oke (1987):
-      - desorptivity ×0.5:  Stage 2 под пологом сохнет вдвое медленнее
-      - eto_factor (лес) = 0.35: 65% инсоляции блокируется кронами
-      - rain_factor = 0.80: 20% осадков перехватывается
+    is_forest — the point is in a forest (OSM natural=wood / landuse=forest).
+    Sources: Horton (1919), Zinke (1967), Oke (1987):
+      - desorptivity ×0.5:  Stage 2 dries twice as slowly under canopy
+      - eto_factor (forest) = 0.35: 65% of insolation is blocked by the crowns
+      - rain_factor = 0.80: 20% of precipitation is intercepted
 
-    slope_deg — угол уклона трейла в градусах.
-    Крутой склон дренирует быстрее → ёмкость ниже:
+    slope_deg — trail gradient angle in degrees.
+    A steep slope drains faster → lower capacity:
       slope_drainage = 1 + sin(slope) × 1.5
     slope_deg=15° → /1.39, slope_deg=30° → /1.75
 
-    aspect_deg — аспект склона, градусы от севера по часовой стрелке (из DEM).
-    None = плоский рельеф или аспект неизвестен → нейтральные коэффициенты.
+    aspect_deg — slope aspect, degrees clockwise from north (from DEM).
+    None = flat terrain or unknown aspect → neutral factors.
 
-    Формулы аспект-коэффициентов (непрерывные косинусные, без бинарных порогов):
+    Aspect factor formulas (continuous cosine, no binary thresholds):
 
       eto_aspect   = 1.0 − 0.4 × cos(aspect_rad)
-        N (0°)  → 0.60  (меньше прямого солнца)
-        S (180°)→ 1.40  → обрезаем до 1.25 (реальное превышение над горизонтальным ETO)
+        N (0°)  → 0.60  (less direct sun)
+        S (180°)→ 1.40  → clipped to 1.25 (realistic excess over horizontal ETO)
         E/W     → 1.00
 
       degree_day = 3.0 − 1.5 × cos(aspect_rad)
-        N (0°)  → 1.50 мм/°С/день  (снег тает медленнее)
-        S (180°)→ 4.50 → обрезаем до 4.00
+        N (0°)  → 1.50 mm/°C/day  (snow melts more slowly)
+        S (180°)→ 4.50 → clipped to 4.00
         E/W     → 3.00
-        Источник: Rango & Martinec (1995)
+        Source: Rango & Martinec (1995)
 
-    terrain_slope_deg — уклон рельефа из DEM (возвращается fetch_aspect_batch вместе с
-    аспектом). Используется как вес аспект-коэффициентов вместо along-track slope_deg,
-    потому что трек может идти по горизонтальному контуру (slope_deg=0°) при явном
-    аспекте склона — в таком случае along-track slope подавлял бы эффект аспекта.
-    Если terrain_slope_deg не задан — фолбэк на slope_deg.
+    terrain_slope_deg — terrain slope from DEM (returned by fetch_aspect_batch together with
+    the aspect). Used as the weight of the aspect factors instead of the along-track slope_deg,
+    because a track can follow a horizontal contour (slope_deg=0°) on a clearly
+    aspected slope — in that case the along-track slope would suppress the aspect effect.
+    If terrain_slope_deg is not given, falls back to slope_deg.
     """
     mods = SURFACE_SOIL_MODIFIERS.get(surface, {"capacity_mult": 1.0, "desorptivity_mult": 1.0, "snow_factor": 1.0})
 
-    # Уклон → дренаж → ёмкость (вдоль трека, из GPX)
+    # Slope → drainage → capacity (along the track, from GPX)
     slope_drainage = 1.0 + math.sin(math.radians(max(0.0, slope_deg))) * 1.5
 
-    # Для аспект-веса используем terrain_slope_deg (DEM) если доступен,
-    # иначе along-track slope_deg (GPX)
+    # For the aspect weight use terrain_slope_deg (DEM) if available,
+    # otherwise the along-track slope_deg (GPX)
     weight_slope = terrain_slope_deg if terrain_slope_deg is not None else slope_deg
 
-    # Аспект-коэффициенты (непрерывная косинусная формула)
+    # Aspect factors (continuous cosine formula)
     if aspect_deg is not None:
-        # Плавное затухание на равнине: DEM slope=0° → weight=0, slope≥5° → weight=1
+        # Smooth fade-out on flat ground: DEM slope=0° → weight=0, slope≥5° → weight=1
         aspect_weight = min(1.0, weight_slope / 5.0)
         cos_a         = math.cos(math.radians(aspect_deg))
         eto_aspect    = 1.0 + aspect_weight * (-0.4 * cos_a)   # 0.6 .. 1.4
@@ -1136,7 +1136,7 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
         eto_aspect = 1.0
         ddf_aspect = 3.0
 
-    # Лесной полог
+    # Forest canopy
     if is_forest:
         eto_forest   = 0.35
         rain_factor  = 0.80
@@ -1146,8 +1146,8 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
         rain_factor  = 1.0
         desorpt_mult = 1.0
 
-    # Нижний лимит eto_factor: даже в самых неблагоприятных условиях
-    # (плотный полог + северный склон) испарение не обнуляется полностью
+    # Lower bound for eto_factor: even in the least favourable conditions
+    # (dense canopy + north-facing slope) evaporation does not drop to zero
     combined_eto = max(0.15, eto_forest * eto_aspect)
 
     result = {
@@ -1155,7 +1155,7 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
         "capacity":          soil_params["capacity"]     * mods["capacity_mult"] / slope_drainage,
         "desorptivity":      soil_params["desorptivity"] * mods["desorptivity_mult"] * desorpt_mult,
         "snow_factor":       mods.get("snow_factor", 1.0),
-        "eto_factor":        combined_eto,   # лес × аспект, ≥ 0.15
+        "eto_factor":        combined_eto,   # forest × aspect, ≥ 0.15
         "rain_factor":       rain_factor,
         "degree_day_factor": ddf_aspect,
         "is_forest":         is_forest,
@@ -1166,8 +1166,8 @@ def apply_surface_modifiers(soil_params: dict, surface: str,
 
 def _point_in_polygon(lat: float, lon: float, nodes: list) -> bool:
     """
-    Ray-casting алгоритм проверки точки в полигоне.
-    nodes — список {'lat': ..., 'lon': ...} из геометрии OSM way.
+    Ray-casting point-in-polygon test.
+    nodes — list of {'lat': ..., 'lon': ...} from an OSM way geometry.
     """
     inside = False
     n = len(nodes)
@@ -1187,14 +1187,14 @@ def _point_in_polygon(lat: float, lon: float, nodes: list) -> bool:
 
 def _fetch_surface_and_forest_batch_net(lat_lon_pairs: list):
     """
-    ОДИН Overpass-запрос для всех точек: поверхности (highway around:30) +
-    лесной полог (natural=wood / landuse=forest по bbox маршрута).
+    ONE Overpass query for all points: surfaces (highway around:30) +
+    forest canopy (natural=wood / landuse=forest within the route bbox).
 
-    Возвращает (surfaces: List[str], forest_flags: List[bool]) в том же порядке.
+    Returns (surfaces: List[str], forest_flags: List[bool]) in the same order.
 
-    Объединение двух запросов в один снижает нагрузку на Overpass вдвое —
-    критично для /batch где 6 маршрутов × 2 запроса = 12 вызовов → rate limit.
-    С объединённым запросом: 6 вызовов → вписываемся в лимит.
+    Merging two queries into one halves the load on Overpass —
+    critical for /batch, where 6 routes × 2 queries = 12 calls → rate limit.
+    With the merged query: 6 calls → within the limit.
     """
     if not lat_lon_pairs:
         return [], []
@@ -1203,17 +1203,17 @@ def _fetch_surface_and_forest_batch_net(lat_lon_pairs: list):
     lons = [lon for lat, lon in lat_lon_pairs]
     bbox = f"{min(lats)-0.01},{min(lons)-0.01},{max(lats)+0.01},{max(lons)+0.01}"
 
-    # Секция highway: around:30 для каждой точки (как в fetch_surface_types_batch)
+    # Highway section: around:30 for each point (as in fetch_surface_types_batch)
     highway_clauses = "".join(
         f"way(around:30,{lat},{lon})[highway];"
         for lat, lon in lat_lon_pairs
     )
 
-    # Объединённый запрос:
-    # .hways — highway ways для определения поверхности
-    # .forest_rels — лесные relation (крупные массивы через relations)
-    # .fways — forest ways (прямые + member ways из relations)
-    # Финальный union выдаёт оба набора в одном ответе
+    # Merged query:
+    # .hways — highway ways for surface detection
+    # .forest_rels — forest relations (large forests mapped as relations)
+    # .fways — forest ways (direct + member ways of the relations)
+    # The final union returns both sets in one response
     query = f"""[out:json][timeout:120];
 ({highway_clauses})->.hways;
 (
@@ -1262,17 +1262,17 @@ out body geom;"""
     if elements is None:
         return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
 
-    # Разделяем по наличию тега highway
+    # Split by presence of the highway tag
     highway_elements = [el for el in elements if "highway" in el.get("tags", {})]
     forest_elements  = [el for el in elements if "highway" not in el.get("tags", {})]
 
-    # Поверхности: используем уже существующую логику _find_surface_for_point
+    # Surfaces: reuse the existing _find_surface_for_point logic
     surfaces = [
         _find_surface_for_point(lat, lon, highway_elements, radius_m=30)
         for lat, lon in lat_lon_pairs
     ]
 
-    # Лесной полог: полигоны из forest_elements (минимум 3 узла)
+    # Forest canopy: polygons from forest_elements (at least 3 nodes)
     polygons = [el["geometry"] for el in forest_elements if len(el.get("geometry", [])) >= 3]
     if polygons:
         forest_flags = [
@@ -1296,25 +1296,25 @@ out body geom;"""
 
 def fetch_forest_flags_batch(lat_lon_pairs: list) -> list:
     """
-    Проверяет наличие лесного полога (OSM natural=wood / landuse=forest)
-    для каждой точки маршрута. Один батч-запрос по bbox всего маршрута.
+    Check for forest canopy (OSM natural=wood / landuse=forest)
+    at each route point. One batch query over the bbox of the whole route.
 
-    Возвращает список bool в том же порядке, что и входные точки.
-    При ошибке Overpass возвращает all-False (без лесных модификаторов),
-    что не ломает симуляцию.
+    Returns a list of bool in the same order as the input points.
+    On an Overpass error returns all-False (no forest modifiers),
+    which does not break the simulation.
     """
     if not lat_lon_pairs:
         return []
 
     lats = [lat for lat, lon in lat_lon_pairs]
     lons = [lon for lat, lon in lat_lon_pairs]
-    # bbox с небольшим отступом для захвата граничных полигонов
+    # bbox with a small margin to catch polygons on the edge
     bbox = f"{min(lats)-0.01},{min(lons)-0.01},{max(lats)+0.01},{max(lons)+0.01}"
 
-    # Запрашиваем:
-    # 1. Напрямую tagged ways (небольшие лесополосы, городские леса)
-    # 2. Relations — крупные лесные массивы (Россия, Скандинавия, Беларусь)
-    #    → рекурсивно разворачиваем в member ways для получения геометрии
+    # We query:
+    # 1. Directly tagged ways (small shelterbelts, urban woods)
+    # 2. Relations — large forests (Russia, Scandinavia, Belarus)
+    #    → recursively expanded into member ways to get the geometry
     query = f"""[out:json][timeout:90];
 (
   relation[natural=wood]({bbox});
@@ -1361,7 +1361,7 @@ out body geom;"""
     if elements is None:
         return [False] * len(lat_lon_pairs)
 
-    # Собираем замкнутые полигоны из way-элементов (минимум 3 узла)
+    # Collect closed polygons from ways (at least 3 nodes)
     polygons = [el["geometry"] for el in elements if len(el.get("geometry", [])) >= 3]
     if not polygons:
         logger.info("fetch_forest_flags_batch: no forest polygons in bbox")
@@ -1380,20 +1380,20 @@ out body geom;"""
 
 def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> list:
     """
-    Вычисляет угол уклона (градусы) для каждой точки из sampled_points
-    по профилю высот трека в окне ±500м вдоль пути.
+    Compute the slope angle (degrees) for each point in sampled_points
+    from the track elevation profile within a ±500 m window along the path.
 
     all_gpx_points — [(lat, lon, elev), ...]
     sampled_points — [(lat, lon, elev, dist_km), ...]
-    Возвращает [slope_deg, ...] в том же порядке.
+    Returns [slope_deg, ...] in the same order.
 
-    Используется как входной параметр для apply_surface_modifiers:
-    крутой склон → быстрый дренаж → меньшая эффективная ёмкость.
+    Used as an input to apply_surface_modifiers:
+    steep slope → fast drainage → lower effective capacity.
     """
     if not all_gpx_points or not sampled_points:
         return [0.0] * len(sampled_points)
 
-    # Строим кумулятивные расстояния по полному треку
+    # Build cumulative distances along the full track
     cum_dists = [0.0]
     for i in range(1, len(all_gpx_points)):
         d = haversine_distance(
@@ -1404,7 +1404,7 @@ def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> li
 
     slopes = []
     for _, _, _, s_dist_km in sampled_points:
-        # Собираем точки трека в окне ±0.5 км от текущей позиции
+        # Collect track points within ±0.5 km of the current position
         window = [
             (cum_dists[i], all_gpx_points[i][2])
             for i in range(len(all_gpx_points))
@@ -1426,53 +1426,53 @@ def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> li
             slopes.append(0.0)
             continue
 
-        # Суммарный абсолютный набор высоты на окне (не чистый перепад)
+        # Total absolute elevation change over the window (not the net difference)
         total_elev_change = sum(abs(elevs[k+1] - elevs[k]) for k in range(len(elevs) - 1))
-        slope_ratio = total_elev_change / (total_dist_km * 1000.0)  # м/м
+        slope_ratio = total_elev_change / (total_dist_km * 1000.0)  # m/m
         slope_angle = math.degrees(math.atan(slope_ratio))
         slopes.append(round(slope_angle, 1))
 
     return slopes
 
 
-# Open-Meteo Elevation API (Copernicus DEM GLO-90, без ключа, до 100 точек за запрос).
-# Раньше использовался api.open-elevation.com, но он регулярно отвечал 429 и зависал.
+# Open-Meteo Elevation API (Copernicus DEM GLO-90, no key, up to 100 points per request).
+# api.open-elevation.com was used before, but it regularly returned 429 and hung.
 ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 ELEVATION_CHUNK = 100
 
 
 def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
     """
-    Вычисляет аспект и уклон рельефа (не трека) для каждой точки по DEM 90м
-    через Open-Meteo Elevation API (бесплатно, без ключа).
+    Compute terrain (not track) aspect and slope for each point from the 90 m DEM
+    via the Open-Meteo Elevation API (free, no key).
 
-    Для каждой точки запрашивает 3 высоты: center, north +100м, east +100м.
-    LON_OFFSET корректируется по широте: lon_offset = lat_offset / cos(lat),
-    чтобы оба смещения были физически ~100м независимо от широты.
+    For each point requests 3 elevations: center, north +100 m, east +100 m.
+    LON_OFFSET is corrected for latitude: lon_offset = lat_offset / cos(lat),
+    so that both offsets are physically ~100 m regardless of latitude.
 
-    Из градиента высот:
-      dz/dy = (elev_N − elev_C) / 100   [м/м, направление север]
-      dz/dx = (elev_E − elev_C) / 100   [м/м, направление восток]
-      aspect         = atan2(−dz/dx, −dz/dy) mod 360   [°, направление «вниз»]
-      terrain_slope  = degrees(atan(sqrt(dz_dy²+dz_dx²)))  [°, крутизна рельефа]
+    From the elevation gradient:
+      dz/dy = (elev_N − elev_C) / 100   [m/m, northward]
+      dz/dx = (elev_E − elev_C) / 100   [m/m, eastward]
+      aspect         = atan2(−dz/dx, −dz/dy) mod 360   [°, downslope direction]
+      terrain_slope  = degrees(atan(sqrt(dz_dy²+dz_dx²)))  [°, terrain steepness]
 
-    Возвращает List[Optional[Tuple[float, float]]]:
-      (aspect_deg, terrain_slope_deg) — или None для плоского/недоступного рельефа.
+    Returns List[Optional[Tuple[float, float]]]:
+      (aspect_deg, terrain_slope_deg) — or None for flat/unavailable terrain.
 
-    terrain_slope_deg используется в apply_surface_modifiers как weight для
-    аспект-коэффициентов (вместо GPX along-track slope, который равен 0 при
-    траверсе горизонтального контура).
+    terrain_slope_deg is used in apply_surface_modifiers as the weight for the
+    aspect factors (instead of the GPX along-track slope, which is 0 when
+    traversing along a horizontal contour).
 
-    При ошибке API — all-None (→ нейтральные коэффициенты, не ломает симуляцию).
+    On an API error — all-None (→ neutral factors, does not break the simulation).
     """
     if not lat_lon_pairs:
         return []
 
-    LAT_OFFSET = 0.0009   # ≈ 100м по широте (константа)
+    LAT_OFFSET = 0.0009   # ≈ 100 m in latitude (constant)
 
     locations = []
     for lat, lon in lat_lon_pairs:
-        # LON_OFFSET пересчитывается для каждой точки под фактическую широту
+        # LON_OFFSET is recomputed for each point for its actual latitude
         lon_offset = LAT_OFFSET / max(0.01, math.cos(math.radians(lat)))
         locations.append({"latitude": lat,              "longitude": lon})
         locations.append({"latitude": lat + LAT_OFFSET, "longitude": lon})
@@ -1489,11 +1489,11 @@ def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
             resp = _http_get_retry(ELEVATION_URL, params=params, timeout=30, max_retries=4)
             raw.extend({"elevation": e} for e in resp.json().get("elevation", []))
     except Exception as e:
-        logger.warning("fetch_aspect_batch: все попытки провалились: %s", e)
+        logger.warning("fetch_aspect_batch: all attempts failed: %s", e)
         return [None] * len(lat_lon_pairs)
 
     if len(raw) != len(locations):
-        logger.warning("fetch_aspect_batch: ожидали %d результатов, получили %d",
+        logger.warning("fetch_aspect_batch: expected %d results, got %d",
                        len(locations), len(raw))
         return [None] * len(lat_lon_pairs)
 
@@ -1507,18 +1507,18 @@ def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
             results.append(None)
             continue
 
-        # Смещение по долготе подобрано так, чтобы физически было те же ~100 м
-        # (lon_offset × 111320 × cos(lat)); раньше здесь забывали cos(lat) и
-        # завышали расстояние на ~35% на широте Грузии.
+        # The longitude offset is chosen so that it is physically the same ~100 m
+        # (lon_offset × 111320 × cos(lat)); previously cos(lat) was forgotten here,
+        # overestimating the distance by ~35% at the latitude of Georgia.
         horiz_m    = 100.0
 
-        dz_dy = (en - ec) / 100.0         # м/м на север (100м фиксировано)
-        dz_dx = (ee - ec) / horiz_m       # м/м на восток (реальное расстояние)
+        dz_dy = (en - ec) / 100.0         # m/m northward (100 m fixed)
+        dz_dx = (ee - ec) / horiz_m       # m/m eastward (actual distance)
 
         gradient_mag = math.sqrt(dz_dy ** 2 + dz_dx ** 2)
 
         if gradient_mag < 1e-4:
-            results.append(None)   # плоский рельеф
+            results.append(None)   # flat terrain
             continue
 
         aspect        = math.degrees(math.atan2(-dz_dx, -dz_dy)) % 360
@@ -1530,9 +1530,9 @@ def _fetch_aspect_batch_net(lat_lon_pairs: list) -> list:
     return results
 
 
-# ─────────────────────────── Кэш статических данных ───────────────────────────
-# Покрытие, лес и рельеф вдоль маршрута почти не меняются, а Overpass и
-# Open-Elevation регулярно лежат. Успешные ответы кладём на диск по хэшу точек.
+# ─────────────────────────── Static data cache ────────────────────────────────
+# Surface, forest and terrain along a route barely change, while Overpass and
+# Open-Elevation are regularly down. Successful responses are stored on disk keyed by a hash of the points.
 STATIC_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 STATIC_CACHE_TTL_DAYS = int(os.getenv("STATIC_CACHE_TTL_DAYS", "30"))
 
@@ -1568,7 +1568,7 @@ def _static_cache_put(kind: str, lat_lon_pairs: list, value) -> None:
 
 
 def fetch_surface_and_forest_batch(lat_lon_pairs: list):
-    """Покрытия + лесной полог с дисковым кэшем (см. _fetch_surface_and_forest_batch_net)."""
+    """Surfaces + forest canopy with a disk cache (see _fetch_surface_and_forest_batch_net)."""
     cached = _static_cache_get("osm", lat_lon_pairs)
     if cached is not None:
         logger.info("fetch_surface_and_forest_batch: cache hit (%d points)", len(lat_lon_pairs))
@@ -1576,10 +1576,10 @@ def fetch_surface_and_forest_batch(lat_lon_pairs: list):
 
     surfaces, forest = _fetch_surface_and_forest_batch_net(lat_lon_pairs)
     if surfaces and all(s == "error" for s in surfaces):
-        # Overpass недоступен — лучше устаревшие данные, чем никаких
+        # Overpass unavailable — stale data is better than none
         stale = _static_cache_get("osm", lat_lon_pairs, allow_stale=True)
         if stale is not None:
-            logger.warning("fetch_surface_and_forest_batch: Overpass недоступен, берём устаревший кэш")
+            logger.warning("fetch_surface_and_forest_batch: Overpass unavailable, using stale cache")
             return stale["surfaces"], stale["forest"]
     elif surfaces:
         _static_cache_put("osm", lat_lon_pairs, {"surfaces": surfaces, "forest": forest})
@@ -1587,15 +1587,15 @@ def fetch_surface_and_forest_batch(lat_lon_pairs: list):
 
 
 def fetch_aspect_batch(lat_lon_pairs: list) -> list:
-    """Аспект и уклон рельефа с дисковым кэшем (см. _fetch_aspect_batch_net)."""
-    cached = _static_cache_get("dem", lat_lon_pairs, allow_stale=True)  # рельеф не меняется
+    """Terrain aspect and slope with a disk cache (see _fetch_aspect_batch_net)."""
+    cached = _static_cache_get("dem", lat_lon_pairs, allow_stale=True)  # terrain does not change
     if cached is not None:
         logger.info("fetch_aspect_batch: cache hit (%d points)", len(lat_lon_pairs))
         return [tuple(r) if r is not None else None for r in cached]
 
     try:
         results = _fetch_aspect_batch_net(lat_lon_pairs)
-    except Exception as e:  # например, не-JSON ответ сервиса
+    except Exception as e:  # e.g. a non-JSON response from the service
         logger.warning("fetch_aspect_batch: %s", e)
         return [None] * len(lat_lon_pairs)
     if any(r is not None for r in results):
@@ -1604,8 +1604,8 @@ def fetch_aspect_batch(lat_lon_pairs: list) -> list:
 
 
 def fetch_clay_batch(lat_lon_pairs: list) -> list:
-    """Доля глины, % (SoilGrids), с дисковым кэшем навсегда: почва не меняется.
-    При сбое — список None (модель возьмёт суглинок по умолчанию)."""
+    """Clay fraction, % (SoilGrids), with a permanent disk cache: soil does not change.
+    On failure — a list of None (the model falls back to default loam)."""
     cached = _static_cache_get("clay", lat_lon_pairs, allow_stale=True)
     if cached is not None:
         return cached
@@ -1613,7 +1613,7 @@ def fetch_clay_batch(lat_lon_pairs: list) -> list:
         from soilgrids import fetch_clay_batch as _net
         clay = _net(lat_lon_pairs)
     except Exception as e:
-        logger.warning("fetch_clay_batch: SoilGrids недоступен: %s", e)
+        logger.warning("fetch_clay_batch: SoilGrids unavailable: %s", e)
         return [None] * len(lat_lon_pairs)
     if any(c is not None for c in clay):
         _static_cache_put("clay", lat_lon_pairs, clay)
@@ -1621,7 +1621,7 @@ def fetch_clay_batch(lat_lon_pairs: list) -> list:
 
 
 def aggregate_status(results):
-    """Агрегируем статусы в проценты"""
+    """Aggregate statuses into percentages"""
     counts = defaultdict(int)
     valid = [r for r in results if "status_key" in r]
     
@@ -1645,8 +1645,8 @@ def aggregate_status(results):
 
 def forecast_trail_drying(results, verbose=True):
     """
-    Прогноз когда трейл станет сухим.
-    Используем все non-paved точки — те же что для текущего статуса.
+    Forecast when the trail will be dry.
+    Uses all non-paved points — the same as for the current status.
     """
     valid = [r for r in results if "moisture" in r]
     if not valid:
@@ -1659,7 +1659,7 @@ def forecast_trail_drying(results, verbose=True):
     
     all_forecasts = []
 
-    # Батч-запрос прогноза для всех точек — один вызов API вместо N
+    # Batch forecast request for all points — one API call instead of N
     lat_lon_pairs = [(p["lat"], p["lon"]) for p in forecast_points]
     try:
         forecasts_data = fetch_forecast_batch(lat_lon_pairs, days_ahead=16)
@@ -1685,8 +1685,8 @@ def forecast_trail_drying(results, verbose=True):
                 "last_date":   point.get("last_date"),
                 "frost":       point.get("frost"),
             }
-            # Те же параметры, что использовались для текущего состояния —
-            # иначе прогноз «прыгает» на стыке сегодня → завтра
+            # The same params as used for the current state —
+            # otherwise the forecast "jumps" at the today → tomorrow boundary
             soil_params = point.get("soil_params") or apply_surface_modifiers(
                 SOIL_PARAMS,
                 point.get("surface", "ground"),
@@ -1712,7 +1712,7 @@ def forecast_trail_drying(results, verbose=True):
     if not all_forecasts:
         return None
     
-    # Собираем по датам
+    # Group by date
     dates = [f["forecast"][0]["date"] for f in all_forecasts if f["forecast"]]
     if not dates:
         return None
@@ -1757,7 +1757,7 @@ def forecast_trail_drying(results, verbose=True):
             "swamp_pct": swamp_count / n * 100,
         })
     
-    # Когда 80% станет "сухо" или "влажно" (можно катать)
+    # When 80% becomes "dry" or "wet" (rideable)
     rideable_date = None
     dry_date = None
     
@@ -1770,8 +1770,8 @@ def forecast_trail_drying(results, verbose=True):
     return {
         "num_points": len(all_forecasts),
         "daily_stats": daily_stats,
-        # Состояние каждой точки по дням:
-        # [(point_dict, {date: (status_key, индекс влажности %, фаза мерзлоты)}), ...]
+        # Per-point state by day:
+        # [(point_dict, {date: (status_key, wetness index %, frost phase)}), ...]
         "per_point": [
             (f["point"], {d["date"]: (index_status(d["index"])[1],
                                       round(100 * d["index"]),
@@ -1779,8 +1779,8 @@ def forecast_trail_drying(results, verbose=True):
                           for d in f["forecast"]})
             for f in all_forecasts
         ],
-        "rideable_date": rideable_date,  # 80% сухо+влажно
-        "dry_date": dry_date,             # 80% сухо
+        "rideable_date": rideable_date,  # 80% dry+wet
+        "dry_date": dry_date,             # 80% dry
     }
 
 

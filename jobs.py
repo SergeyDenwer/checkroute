@@ -1,10 +1,10 @@
 """
-Фоновые задачи расчёта: анализ GPX/Komoot и пересчёт «моих маршрутов».
+Background computation jobs: GPX/Komoot analysis and refresh of "my routes".
 
-Каждая задача идёт в отдельном потоке со своим event loop — расчёт местами
-синхронный и не должен подвешивать API. Состояние задач — в памяти процесса
-(после перезапуска API незавершённые задачи теряются, приложение просто
-запустит заново). По завершении — пуш на устройства пользователя.
+Each job runs in its own thread with its own event loop — the computation is partly
+synchronous and must not block the API. Job state lives in process memory
+(unfinished jobs are lost when the API restarts; the app simply
+starts them again). On completion, a push is sent to the user's devices.
 """
 
 import asyncio
@@ -27,15 +27,15 @@ from trail_moisture_v4 import WeatherLimitError
 logger = logging.getLogger("checkroute.jobs")
 
 MAX_PARALLEL_JOBS = int(os.getenv("MAX_PARALLEL_JOBS", "2"))
-REFRESH_PARALLEL = int(os.getenv("REFRESH_PARALLEL", "2"))   # маршрутов одновременно внутри пересчёта
+REFRESH_PARALLEL = int(os.getenv("REFRESH_PARALLEL", "2"))   # routes computed concurrently within one refresh
 KEEP_JOBS_S = 24 * 3600
-# временные GPX — внутри cache/: под sandbox systemd /tmp может быть только на чтение
+# temporary GPX files live in cache/: under the systemd sandbox /tmp may be read-only
 TMP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "tmp")
 
 _pool = ThreadPoolExecutor(max_workers=MAX_PARALLEL_JOBS, thread_name_prefix="job")
 _jobs: dict = {}
 _lock = threading.Lock()
-_refresh_lock = threading.Lock()     # один пересчёт библиотеки за раз
+_refresh_lock = threading.Lock()     # one library refresh at a time
 
 
 def _new(kind: str, user: str, name: str = "") -> dict:
@@ -92,10 +92,10 @@ def _progress_cb(job: dict, lo: float = 0.0, hi: float = 1.0):
     return cb
 
 
-# ── Анализ одного GPX ────────────────────────────────────────────────────────
+# ── Single GPX analysis ────────────────────────────────────────────────────────
 
 def submit_analysis(user: str, gpx_path: str, name: str, save: bool, komoot: str = "") -> dict:
-    """gpx_path — временный файл, задача забирает его себе (удалит после расчёта)."""
+    """gpx_path is a temporary file; the job takes ownership of it (deletes it after the computation)."""
     job = _new("analyze", user, name)
     _pool.submit(_run_analysis, job, gpx_path, name, save, komoot)
     return job
@@ -132,10 +132,10 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             pass
 
 
-# ── Пересчёт «моих маршрутов» ────────────────────────────────────────────────
+# ── Refresh of "my routes" ────────────────────────────────────────────────
 
 def submit_refresh(user: str, route_id: str = None, force: bool = False) -> dict:
-    """Пересчитать устаревшие маршруты (или один route_id; force — даже свежие)."""
+    """Recompute stale routes (or a single route_id; force — even fresh ones)."""
     job = _new("refresh", user, "Мои маршруты" if route_id is None else "")
     _pool.submit(_run_refresh, job, route_id, force)
     return job
@@ -158,7 +158,7 @@ def _run_refresh(job, route_id, force):
             if job["error"]:
                 _finish(job, "⚠️ Пересчёт прерван", job["error"], ok=False)
             elif not routes:
-                _update(job, status="done", progress=1.0, finished_at=time.time())   # без пуша
+                _update(job, status="done", progress=1.0, finished_at=time.time())   # no push
             else:
                 body = f"Посчитано {job['routes_done'] - len(failed)} из {len(routes)}"
                 if failed:
@@ -193,7 +193,7 @@ async def _refresh_routes(job, routes):
     await asyncio.gather(*(one(r) for r in routes))
 
 
-# ── вспомогательное ──────────────────────────────────────────────────────────
+# ── helpers ──────────────────────────────────────────────────────────
 
 def _user_error(e: Exception) -> str:
     if isinstance(e, WeatherLimitError):
@@ -209,7 +209,7 @@ def temp_gpx_path() -> str:
 
 
 def stash_upload(src_fileobj) -> str:
-    """Сохранить загруженный файл во временный GPX (задача удалит его сама)."""
+    """Save an uploaded file to a temporary GPX (the job deletes it itself)."""
     os.makedirs(TMP_DIR, exist_ok=True)
     fd, path = tempfile.mkstemp(suffix=".gpx", dir=TMP_DIR)
     with os.fdopen(fd, "wb") as out:

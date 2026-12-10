@@ -1,11 +1,11 @@
-"""Доля глины в верхнем слое почвы (0–5 см) из SoilGrids 2.0 (ISRIC, сетка 250 м).
+"""Clay fraction of the topsoil (0–5 cm) from SoilGrids 2.0 (ISRIC, 250 m grid).
 
-Один WCS-запрос GeoTIFF на bbox маршрута, затем значения снимаются для каждой
-точки. REST-API ISRIC по точкам медленный и с жёстким лимитом, поэтому WCS.
-Свой мини-декодер TIFF (deflate, predictor 2, int16) — чтобы не тянуть
-numpy/rasterio ради одного растра.
+One WCS GeoTIFF request for the route's bbox, then values are sampled for each
+point. ISRIC's per-point REST API is slow and strictly rate-limited, hence WCS.
+A small custom TIFF decoder (deflate, predictor 2, int16) avoids pulling in
+numpy/rasterio for a single raster.
 
-Источник: Poggio et al. (2021), SOIL 7:217–240; https://docs.isric.org/globaldata/soilgrids/
+Source: Poggio et al. (2021), SOIL 7:217–240; https://docs.isric.org/globaldata/soilgrids/
 """
 
 import logging
@@ -18,16 +18,16 @@ import requests
 logger = logging.getLogger(__name__)
 
 WCS_URL = "https://maps.isric.org/mapserv"
-NATIVE_DEG = 0.0025          # шаг сетки, который отдаёт сервис (~250 м)
-MAX_PX = 1000                # не просить растр больше 1000×1000
-PAD_DEG = 0.01               # запас вокруг bbox маршрута
+NATIVE_DEG = 0.0025          # grid step served by the service (~250 m)
+MAX_PX = 1000                # never request a raster larger than 1000×1000
+PAD_DEG = 0.01               # padding around the route's bbox
 NODATA = -32768
 
 
 def _read_tiff_int16(b: bytes) -> Tuple[int, int, List[int], Tuple[float, float, float, float]]:
-    """Минимальный декодер одноканального int16 GeoTIFF (тайлы или полосы,
-    без сжатия или deflate, predictor 1/2). Возвращает (w, h, пиксели построчно,
-    (x0, y0, dx, dy)) — координаты левого верхнего угла и шаг пикселя."""
+    """Minimal decoder for single-band int16 GeoTIFF (tiles or strips,
+    uncompressed or deflate, predictor 1/2). Returns (w, h, row-major pixels,
+    (x0, y0, dx, dy)) — top-left corner coordinates and pixel step."""
     bo = "<" if b[:2] == b"II" else ">"
     ifd = struct.unpack(bo + "I", b[4:8])[0]
     n = struct.unpack(bo + "H", b[ifd:ifd + 2])[0]
@@ -54,10 +54,10 @@ def _read_tiff_int16(b: bytes) -> Tuple[int, int, List[int], Tuple[float, float,
     if compression not in (1, 8, 32946):
         raise ValueError(f"сжатие {compression} не поддерживается")
 
-    if 322 in tags:  # тайлы
+    if 322 in tags:  # tiles
         tw, th = tags[322][0], tags[323][0]
         offsets, counts = tags[324], tags[325]
-    else:            # полосы
+    else:            # strips
         tw, th = w, tags.get(278, (h,))[0]
         offsets, counts = tags[273], tags[279]
 
@@ -89,7 +89,7 @@ def _read_tiff_int16(b: bytes) -> Tuple[int, int, List[int], Tuple[float, float,
 
 
 def fetch_clay_batch(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[float]]:
-    """Доля глины, %, для каждой точки (None — нет данных: город, вода, сбой)."""
+    """Clay fraction, %, for each point (None — no data: urban, water, failure)."""
     if not lat_lon_pairs:
         return []
     lats = [p[0] for p in lat_lon_pairs]
@@ -119,15 +119,15 @@ def fetch_clay_batch(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[fl
     def value(col, row):
         if 0 <= col < w and 0 <= row < h:
             v = pix[row * w + col]
-            if v not in (NODATA, 0):   # 0 — город/вода/нет почвы
-                return v / 10.0        # г/кг → %
+            if v not in (NODATA, 0):   # 0 — urban/water/no soil
+                return v / 10.0        # g/kg → %
         return None
 
     out: List[Optional[float]] = []
     for lat, lon in lat_lon_pairs:
         col, row = int((lon - x0) / dx), int((y0 - lat) / dy)
         v = value(col, row)
-        # Нет почвы прямо под точкой (часто дорога в селе) — среднее соседей в ±2 пикселя
+        # No soil right under the point (often a village road) — average of neighbours within ±2 pixels
         if v is None:
             near = [value(col + i, row + j) for i in range(-2, 3) for j in range(-2, 3)]
             near = [x for x in near if x is not None]
