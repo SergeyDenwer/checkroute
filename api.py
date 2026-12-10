@@ -363,7 +363,7 @@ def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_us
         try:
             route_library.set_archived(rid, body.archived)
         except route_library.ActiveLimitError as e:
-            tab = "асфальтовых" if e.kind == "paved" else "гревел-"
+            tab = "шоссейных" if e.kind == "paved" else "гревел-"
             raise HTTPException(
                 status_code=409,
                 detail=f"Активных {tab} маршрутов уже {route_library.MAX_ACTIVE} — сначала отправь в архив другой")

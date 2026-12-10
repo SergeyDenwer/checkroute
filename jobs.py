@@ -136,7 +136,7 @@ def _run_analysis(job, gpx_path, name, save, komoot):
 
 # ── Refresh of "my routes" ────────────────────────────────────────────────
 
-KIND_RU = {"gravel": "Гревел", "paved": "Асфальт"}
+KIND_RU = {"gravel": "Гревел", "paved": "Шоссе"}
 
 
 def submit_refresh(user: str, route_id: str = None, force: bool = False, kind: str = None) -> dict:
