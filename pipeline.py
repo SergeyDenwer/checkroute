@@ -10,12 +10,11 @@ import logging
 import os
 from datetime import datetime
 
-from route_card import (
-    RouteCardData, ForecastRow,
+from route_result import (
+    RouteCardData, ForecastRow, RouteMapData, MapDay,
     compute_condition_index, verdict_from_ci,
 )
 
-from route_map import RouteMapData, MapDay
 import analysis_store
 import route_library
 

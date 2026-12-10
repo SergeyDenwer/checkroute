@@ -1,9 +1,8 @@
 """
 Хранилище результатов анализа маршрутов на диске (cache/analyses/<id>.json).
 
-Пишет бот после анализа GPX, читают бот (кнопки дней под картой) и API для
-Mini App. JSON самодостаточен: по нему можно заново нарисовать карту на любой
-день без пересчёта модели и без обращений к погодным API.
+Пишут фоновые задачи (jobs.py), читает API — приложение и Mini App. JSON
+самодостаточен: трек, точки и состояние на каждый день, без пересчёта модели.
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import List, Optional
 
-from route_map import MapDay, RouteMapData, bad_stretches, nearest_point_index, stretch_trend
+from route_result import RouteMapData, bad_stretches, nearest_point_index, stretch_trend
 
 logger = logging.getLogger(__name__)
 
@@ -163,25 +162,3 @@ def list_recent(limit: int = 30) -> List[dict]:
             "days": [{"label": d["label"], "level": d["level"]} for d in p["days"]],
         })
     return out
-
-
-def map_data_from_payload(p: dict) -> RouteMapData:
-    """Обратно в RouteMapData — чтобы бот мог перерисовать PNG-карту на любой день."""
-    days = [MapDay(date=d["date"], label=d["label"], level=d["level"],
-                   statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0),
-                   moisture=d.get("moisture", []),
-                   phases=d.get("phases", []),
-                   our_rel=d.get("our_rel", []),
-                   om_rel=d.get("om_rel", [])) for d in p["days"]]
-    today = days[0].statuses if days else []
-    return RouteMapData(
-        track=[(t[0], t[1]) for t in p["track"]],
-        points=[(pt["km"], today[n] if n < len(today) else "nodata")
-                for n, pt in enumerate(p["points"])],
-        step_km=p["step_km"],
-        days=days,
-        second_opinion=p.get("second_opinion"),
-        rain_now=p.get("rain_now", False),
-        snow_now=p.get("snow_now", False),
-    )
-

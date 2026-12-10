@@ -18,6 +18,8 @@
 | `komoot.py` | тур Komoot по ссылке → GPX |
 | `push.py` | пуши через Expo Push Service, `data/devices.json` |
 | `sessions.py` | сессии после входа через Google, `data/sessions.json` |
+| `route_result.py` | структуры результата, вердикт по доле грязи, грязные участки |
+| `soilgrids.py` | доля глины из SoilGrids (GeoTIFF) |
 | `route_library.py` | «мои маршруты», `data/library.json` + GPX |
 | `analysis_store.py` | сохранённые анализы, `cache/analyses/` |
 

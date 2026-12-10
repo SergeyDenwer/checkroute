@@ -4,7 +4,7 @@
   data/library.json         — [{id, name, gpx, komoot, added_at, last_aid, analyzed_at}, ...]
   data/routes/<id>.gpx      — сами треки
 
-Пишут два процесса (бот и API), поэтому каждое изменение — под файловой
+Пишут API и фоновые задачи (потоки), поэтому каждое изменение — под файловой
 блокировкой: прочитать → изменить → атомарно записать.
 
 При первом запуске список заполняется из папки routes/ репозитория
@@ -29,7 +29,7 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.join(APP_DIR, "data"))
 LIB_PATH = os.path.join(DATA_DIR, "library.json")
 GPX_DIR = os.path.join(DATA_DIR, "routes")
 SEED_DIR = os.path.join(APP_DIR, "routes")
-# Копии присланных GPX по id анализа — чтобы «⭐ В мои маршруты» работала после анализа
+# Копии присланных GPX по id анализа — чтобы «добавить в мои маршруты» работало после анализа
 UPLOADS_DIR = os.path.join(APP_DIR, "cache", "uploads")
 MAX_UPLOADS = 200
 

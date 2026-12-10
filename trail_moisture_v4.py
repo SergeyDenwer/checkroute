@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """
-Trail Moisture Index Calculator v4
-С поддержкой GPX треков — анализ множества точек вдоль маршрута.
+Модель влажности грунта вдоль маршрута (используется pipeline.py).
 
-Использование:
-  python trail_moisture_v4.py --gpx trail.gpx
-  python trail_moisture_v4.py --gpx trail.gpx --soil chernozem
-  python trail_moisture_v4.py --gpx trail.gpx --sample-km 3
+GPX → контрольные точки → покрытие/лес (OSM), склоны (DEM), глина (SoilGrids),
+погода (Open-Meteo) → суточная симуляция влажности поверхностного слоя с
+мерзлотой → статус точки сегодня и прогноз на дни вперёд.
 """
 
 import logging
@@ -14,7 +12,6 @@ import re
 import time
 import requests
 from datetime import datetime, timedelta
-import argparse
 import hashlib
 import json
 import math
@@ -245,21 +242,6 @@ def sample_points_by_distance(points, sample_km=5.0):
 PAVED_SURFACES = {"asphalt", "paved", "concrete", "sett"}
 
 
-def get_point_at_distance(points, target_dist_km):
-    """
-    Возвращает (lat, lon, elev, cum_dist) — точку трека на расстоянии
-    target_dist_km от начала. None если target_dist_km за пределами трека.
-    """
-    cum = 0.0
-    for i in range(1, len(points)):
-        d = haversine_distance(points[i-1][0], points[i-1][1], points[i][0], points[i][1])
-        cum += d
-        if cum >= target_dist_km:
-            return points[i][0], points[i][1], points[i][2], cum
-    return None
-
-
-
 class WeatherLimitError(Exception):
     """Open-Meteo исчерпал часовой/дневной лимит — повторять запросы бессмысленно."""
 
@@ -327,80 +309,6 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
             else:
                 raise
     raise Exception(f"GET {url.split('?')[0]} не ответил за {max_retries} попыток")
-
-
-def _http_post_retry(url, json=None, data=None, timeout=60, max_retries=8, base_delay=2):
-    """POST-запрос с экспоненциальным backoff."""
-    for attempt in range(max_retries):
-        try:
-            resp = requests.post(url, json=json, data=data, timeout=timeout)
-            if resp.status_code == 200:
-                return resp
-            if resp.status_code in (429, 503, 504):
-                delay = min(base_delay * (2 ** attempt), 120)
-                logger.warning("POST %s HTTP %s, retry %d/%d через %ds",
-                               url, resp.status_code, attempt + 1, max_retries, delay)
-                time.sleep(delay)
-                continue
-            raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
-        except requests.exceptions.Timeout:
-            delay = min(base_delay * (2 ** attempt), 120)
-            logger.warning("POST %s timeout, retry %d/%d через %ds",
-                           url, attempt + 1, max_retries, delay)
-            time.sleep(delay)
-        except Exception as e:
-            if attempt < max_retries - 1:
-                delay = min(base_delay * (2 ** attempt), 120)
-                logger.warning("POST %s: %s, retry %d/%d через %ds",
-                               url, e, attempt + 1, max_retries, delay)
-                time.sleep(delay)
-            else:
-                raise
-    raise Exception(f"POST {url} не ответил за {max_retries} попыток")
-
-
-def fetch_weather_data(lat, lon, days_back=14):
-    """Получаем данные погоды из Open-Meteo"""
-    end_date = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-    
-    url = "https://archive-api.open-meteo.com/v1/archive"
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": start_date,
-        "end_date": end_date,
-        "daily": ",".join([
-            "temperature_2m_mean",
-            "rain_sum",
-            "snowfall_sum",
-            "et0_fao_evapotranspiration",
-        ]),
-        "timezone": "auto"
-    }
-    
-    return _http_get_retry(url, params=params, timeout=30).json()
-
-
-def fetch_forecast(lat, lon, days_ahead=16):
-    """Получаем прогноз погоды"""
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "daily": ",".join([
-            "temperature_2m_max",
-            "temperature_2m_min",
-            "rain_sum",
-            "snowfall_sum",
-            "et0_fao_evapotranspiration",
-            "wind_speed_10m_mean",
-        ]),
-        "forecast_days": days_ahead,
-        "timezone": "auto"
-    }
-
-    return _http_get_retry(url, params=params, timeout=30).json()
 
 
 def _simulate_day(temp_mean, rain, snowfall_cm, eto, surface_moisture, snow_cover, wet_index,
@@ -1163,70 +1071,6 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
         return False, 0.0, False, 0.0
 
 
-def fetch_surface_type(lat: float, lon: float) -> str:
-    """
-    Тип покрытия OSM для точки.
-    Возвращает OSM surface tag, 'asphalt' для дорожных highway без surface тега,
-    'ground' если данных нет, 'error' если Overpass недоступен.
-    """
-    query = (
-        f"[out:json][timeout:10];"
-        f"way(around:30,{lat},{lon})"
-        f"[highway];"
-        f"out tags;"
-    )
-    # Ждём доступного слота перед запросом
-    if not _overpass_wait_for_slot():
-        logger.warning("surface_type: Overpass no slot available at (%.5f, %.5f) → error", lat, lon)
-        return "error"
-    for attempt in range(3):
-        try:
-            resp = _overpass_post(query, timeout=12)
-        except Exception as e:
-            logger.warning("surface_type exception at (%.5f, %.5f): %s", lat, lon, e)
-            return "error"
-
-        if resp.status_code == 429:
-            # Слот пропал между проверкой и запросом — ждём и делаем ещё одну попытку
-            logger.warning("surface_type: unexpected 429 at (%.5f, %.5f), waiting for slot...", lat, lon)
-            if not _overpass_wait_for_slot():
-                return "error"
-            continue  # повтор с тем же слотом
-
-        if resp.status_code in (502, 503, 504):
-            # Сервер перегружен — короткая пауза и повтор
-            wait = 5 * (attempt + 1)
-            logger.warning("surface_type OSM HTTP %s at (%.5f, %.5f), retry in %ds (attempt %d/3)",
-                           resp.status_code, lat, lon, wait, attempt + 1)
-            time.sleep(wait)
-            continue
-
-        if resp.status_code != 200:
-            logger.warning("surface_type OSM HTTP %s at (%.5f, %.5f) → error", resp.status_code, lat, lon)
-            return "error"
-        elements = resp.json().get("elements", [])
-        if not elements:
-            logger.debug("surface_type no ways at (%.5f, %.5f) → ground", lat, lon)
-            return "ground"
-        logger.debug("surface_type (%.5f, %.5f) ways=%s", lat, lon,
-                     [(el["tags"].get("highway"), el["tags"].get("surface")) for el in elements])
-        for el in elements:
-            if "surface" in el.get("tags", {}):
-                result = el["tags"]["surface"]
-                logger.info("surface_type (%.5f, %.5f) surface_tag=%s", lat, lon, result)
-                return result
-        for el in elements:
-            hw = el.get("tags", {}).get("highway")
-            if hw in _PAVED_HIGHWAY_TYPES:
-                logger.info("surface_type (%.5f, %.5f) no surface tag, highway=%s → asphalt", lat, lon, hw)
-                return "asphalt"
-        hw_types = [el.get("tags", {}).get("highway") for el in elements]
-        logger.info("surface_type (%.5f, %.5f) highway=%s, no surface tag → ground", lat, lon, hw_types)
-        return "ground"
-    logger.warning("surface_type all retries failed at (%.5f, %.5f) → error", lat, lon)
-    return "error"
-
-
 def apply_surface_modifiers(soil_params: dict, surface: str,
                             is_forest: bool = False,
                             slope_deg: float = 0.0,
@@ -1776,128 +1620,6 @@ def fetch_clay_batch(lat_lon_pairs: list) -> list:
     return clay
 
 
-def get_status(moisture, capacity):
-    """Возвращает статус и ключ"""
-    pct = moisture / capacity
-    for threshold, label, key in STATUS_THRESHOLDS:
-        if pct < threshold:
-            return label, key
-    return STATUS_THRESHOLDS[-1][1], STATUS_THRESHOLDS[-1][2]
-
-
-def analyze_trail(gpx_file, sample_km=5.0, verbose=True):
-    """
-    Анализ всего трейла:
-    1. Парсим GPX
-    2. Сэмплируем точки каждые N км
-    3. Для каждой точки получаем погоду и считаем влажность
-    4. Агрегируем результаты
-    """
-    if verbose:
-        print(f"📂 Загружаю GPX: {gpx_file}")
-    
-    points = parse_gpx(gpx_file)
-    if not points:
-        raise Exception("GPX файл пустой или не содержит точек")
-    
-    total_distance = 0
-    for i in range(1, len(points)):
-        total_distance += haversine_distance(
-            points[i-1][0], points[i-1][1],
-            points[i][0], points[i][1]
-        )
-    
-    if verbose:
-        print(f"   Точек в треке: {len(points)}")
-        print(f"   Длина трека: {total_distance:.1f} км")
-    
-    sampled = sample_points_by_distance(points, sample_km)
-    if verbose:
-        print(f"   Точек для анализа: {len(sampled)} (каждые {sample_km} км)")
-        print()
-
-    lat_lon_pairs = [(lat, lon) for lat, lon, elev, dist_km in sampled]
-
-    if verbose:
-        print(f"   Запрашиваю покрытия и лесной полог для {len(sampled)} точек (batch Overpass)...")
-    surfaces, forest_flags = fetch_surface_and_forest_batch(lat_lon_pairs)
-
-    if verbose:
-        print(f"   Запрашиваю аспект склонов (SRTM DEM)...")
-    aspect_results = fetch_aspect_batch(lat_lon_pairs)
-    clay = fetch_clay_batch(lat_lon_pairs)
-
-    if verbose:
-        print(f"   Запрашиваю погоду для {len(sampled)} точек (batch Open-Meteo)...")
-    weather_batch = fetch_weather_data_batch(lat_lon_pairs, days_back=HISTORY_DAYS)
-
-    # Уклон из GPX-профиля
-    slope_degs = compute_slopes_for_sampled(points, sampled)
-
-    if verbose:
-        print()
-
-    # Анализ каждой точки (чистые вычисления, без сетевых вызовов)
-    results = []
-    for idx, (lat, lon, elev, dist_km) in enumerate(sampled):
-        if verbose:
-            print(f"   [{idx+1}/{len(sampled)}] км {dist_km:.1f}: ({lat:.4f}, {lon:.4f})...", end=" ", flush=True)
-
-        try:
-            surface   = surfaces[idx]
-            weather   = weather_batch[idx]
-            if weather is None:
-                raise Exception("нет данных погоды")
-            is_forest  = forest_flags[idx]  if idx < len(forest_flags)  else False
-            slope_deg  = slope_degs[idx]    if idx < len(slope_degs)    else 0.0
-            dem        = aspect_results[idx] if idx < len(aspect_results) else None
-            aspect_deg, terrain_slope_deg = dem if dem is not None else (None, None)
-
-            soil_params = apply_surface_modifiers(
-                SOIL_PARAMS, surface,
-                is_forest=is_forest,
-                slope_deg=slope_deg,
-                aspect_deg=aspect_deg,
-                terrain_slope_deg=terrain_slope_deg,
-                clay_pct=clay[idx] if idx < len(clay) else None,
-            )
-            state = simulate_moisture(weather, soil_params)
-            status_label, status_key = state["status_label"], state["status_key"]
-
-            results.append({
-                "lat": lat, "lon": lon, "elevation": elev,
-                "distance_km": dist_km,
-                "surface":     surface,
-                "is_forest":   is_forest,
-                "slope_deg":   slope_deg,
-                "aspect_deg":  aspect_deg,
-                "moisture":    state["moisture"],
-                "capacity":    state["capacity"],
-                "wet_index":   state["wet_index"],
-                "snow_cover":  state["snow_cover"],
-                "stage2_days": state["stage2_days"],
-                "last_date":   state["last_date"],
-                "frost":       state["frost"],
-                "clay_pct":    soil_params["clay_pct"] if soil_params["clay_known"] else None,
-                "soil_params": soil_params,
-                "status_label": status_label,
-                "status_key":   status_key,
-            })
-
-            if verbose:
-                print(f"{status_label} ({state['moisture']:.1f}мм)")
-
-        except Exception as e:
-            if verbose:
-                print(f"⚠️ Ошибка: {e}")
-            results.append({
-                "lat": lat, "lon": lon, "elevation": elev, "distance_km": dist_km,
-                "error": str(e)
-            })
-    
-    return results, total_distance
-
-
 def aggregate_status(results):
     """Агрегируем статусы в проценты"""
     counts = defaultdict(int)
@@ -2062,134 +1784,3 @@ def forecast_trail_drying(results, verbose=True):
     }
 
 
-def get_trail_verdict(dry_pct, wet_pct, mud_pct, swamp_pct):
-    """
-    Вердикт по трейлу на основе распределения статусов.
-    4 уровня:
-    - МОЖНО: >= 70% сухо
-    - СКОРЕЕ МОЖНО: >= 50% сухо ИЛИ (сухо+влажно >= 80% И сухо >= 30%)
-    - СКОРЕЕ НЕЛЬЗЯ: сухо+влажно >= 50% но не дотягивает до "скорее можно"
-    - НЕЛЬЗЯ: грязь+месиво > 50%
-    """
-    good = dry_pct
-    ok = dry_pct + wet_pct
-
-    if good >= 70:
-        return "✅ МОЖНО", 4
-    elif good >= 50 or (ok >= 80 and good >= 30):
-        return "🟢 СКОРЕЕ МОЖНО", 3
-    elif ok >= 50:
-        return "🟠 СКОРЕЕ НЕЛЬЗЯ", 2
-    else:
-        return "🔴 НЕЛЬЗЯ", 1
-
-
-def print_summary(results, total_distance, forecast_info):
-    """Печатаем красивый итог"""
-    
-    print(f"\n{'='*60}")
-    print(f"📊 ИТОГО ПО ТРЕЙЛУ ({total_distance:.1f} км)")
-    print(f"{'='*60}")
-    
-    agg = aggregate_status(results)
-    
-    # Красивые полоски
-    bar_width = 40
-    for key in ["dry", "wet", "mud", "swamp"]:
-        if key in agg:
-            info = agg[key]
-            filled = int(info["percent"] / 100 * bar_width)
-            bar = "█" * filled + "░" * (bar_width - filled)
-            print(f"{info['label']:<12} {bar} {info['percent']:>5.1f}%")
-    
-    # Вердикт
-    print(f"\n{'─'*60}")
-    
-    dry_pct = agg.get("dry", {}).get("percent", 0)
-    wet_pct = agg.get("wet", {}).get("percent", 0)
-    mud_pct = agg.get("mud", {}).get("percent", 0)
-    swamp_pct = agg.get("swamp", {}).get("percent", 0)
-    
-    verdict, _ = get_trail_verdict(dry_pct, wet_pct, mud_pct, swamp_pct)
-    print(f"🎯 {verdict}")
-    
-    # Прогноз
-    if forecast_info:
-        print(f"\n{'─'*60}")
-        print(f"🔮 ПРОГНОЗ (на основе {forecast_info['num_points']} точек):")
-        
-        # Показываем таблицу прогноза с вердиктами
-        print(f"\n{'Дата':<12} {'Сухо':>6} {'Влажно':>7} {'Грязь':>6} {'Месиво':>7}  {'Вердикт':<20}")
-        print("-" * 70)
-        
-        for ds in forecast_info["daily_stats"][:12]:  # первые 12 дней
-            date_short = ds["date"][5:]  # убираем год
-            v, _ = get_trail_verdict(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
-            print(f"{date_short:<12} {ds['dry_pct']:>5.0f}% {ds['wet_pct']:>6.0f}% "
-                  f"{ds['mud_pct']:>5.0f}% {ds['swamp_pct']:>6.0f}%  {v:<20}")
-        
-        print()
-        
-        # Находим даты переходов между статусами
-        prev_verdict = None
-        transitions = []
-        for ds in forecast_info["daily_stats"]:
-            v, level = get_trail_verdict(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
-            if v != prev_verdict:
-                transitions.append((ds["date"], v, level))
-                prev_verdict = v
-        
-        # Сортируем по уровню статуса и показываем первое вхождение каждого
-        seen_levels = set()
-        sorted_transitions = []
-        for date_str, v, level in transitions:
-            if level not in seen_levels:
-                sorted_transitions.append((date_str, v, level))
-                seen_levels.add(level)
-        
-        # Сортируем по уровню (1=нельзя, 2=скорее нельзя, 3=скорее можно, 4=можно)
-        sorted_transitions.sort(key=lambda x: x[2])
-        
-        today = datetime.now().date()
-        for date_str, v, level in sorted_transitions:
-            dt = datetime.strptime(date_str, "%Y-%m-%d").date()
-            days_until = (dt - today).days
-            if days_until >= 0:
-                print(f"{v}: {date_str} (через {days_until} дн)")
-            else:
-                print(f"{v}: сейчас")
-    
-    print(f"{'='*60}\n")
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Trail Moisture v4 — GPX анализ')
-    parser.add_argument('--gpx', type=str, required=True, help='Путь к GPX файлу')
-    parser.add_argument('--sample-km', type=float, default=5.0,
-                        help='Интервал сэмплирования в км (по умолчанию 5)')
-    parser.add_argument('--no-forecast', action='store_true', help='Не делать прогноз')
-    args = parser.parse_args()
-    
-    print(f"\n{'='*60}")
-    print(f"🚵 TRAIL MOISTURE INDEX v4 (GPX Analysis)")
-    print(f"📅 {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print(f"{'='*60}\n")
-    
-    # Анализ трейла
-    results, total_distance = analyze_trail(
-        args.gpx,
-        sample_km=args.sample_km,
-        verbose=True
-    )
-
-    # Прогноз
-    forecast_info = None
-    if not args.no_forecast:
-        forecast_info = forecast_trail_drying(results, verbose=True)
-
-    # Итог
-    print_summary(results, total_distance, forecast_info)
-
-
-if __name__ == "__main__":
-    main()
