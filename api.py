@@ -289,6 +289,18 @@ def _aware(ts: str | None) -> str | None:
     return datetime.fromisoformat(ts).astimezone().isoformat() if ts else None
 
 
+def _ground_share(payload: dict):
+    """Share of the route distance that is not paved (first day's statuses)."""
+    pts, st = payload.get("points") or [], (payload.get("days") or [{}])[0].get("statuses") or []
+    total = ground = 0.0
+    for i, p in enumerate(pts):
+        step = (pts[i + 1]["km"] if i + 1 < len(pts) else p["km"]) - p["km"]
+        total += step
+        if i < len(st) and st[i] != "paved":
+            ground += step
+    return round(ground / total, 3) if total else None
+
+
 @app.get("/api/library")
 def library(user: dict = Depends(require_user)):
     """"My routes" with per-day verdicts from the latest analysis, plus the active limit."""
@@ -306,6 +318,7 @@ def library(user: dict = Depends(require_user)):
             "archived": bool(r.get("archived")),
             "archived_at": _aware(r.get("archived_at")),
             "length_km": p.get("length_km") if p else None,
+            "ground_share": _ground_share(p) if p else None,
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in p["days"]] if p else [],
         })
