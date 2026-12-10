@@ -1,14 +1,16 @@
-""""My routes" — the list of GPX tracks for the /batch summary.
+"""Saved routes ("Мои маршруты"): GPX tracks the user added from the app.
 
 Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
-  data/library.json         — [{id, name, gpx, komoot, added_at, last_aid, analyzed_at}, ...]
+  data/library.json         — [{id, name, komoot, added_at, last_aid, analyzed_at,
+                                archived, archived_at}, ...]
   data/routes/<id>.gpx      — the tracks themselves
+
+Active routes are recomputed by the batch refresh; there are at most MAX_ACTIVE of
+them. Archived routes keep their last analysis and are only recomputed on request.
+A route added while the active list is full goes straight to the archive.
 
 Written by the API and background jobs (threads), so every change happens under a file
 lock: read → modify → write atomically.
-
-On first run the list is populated from the repository's routes/ folder
-(+ Komoot links from routes/routes.json).
 """
 
 import fcntl
@@ -28,7 +30,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(APP_DIR, "data"))
 LIB_PATH = os.path.join(DATA_DIR, "library.json")
 GPX_DIR = os.path.join(DATA_DIR, "routes")
-SEED_DIR = os.path.join(APP_DIR, "routes")
+MAX_ACTIVE = int(os.getenv("MAX_ACTIVE_ROUTES", "10"))
 # Copies of uploaded GPX files by analysis id, so "add to my routes" works after an analysis
 UPLOADS_DIR = os.path.join(APP_DIR, "cache", "uploads")
 MAX_UPLOADS = 200
@@ -62,45 +64,21 @@ def _write(items: list) -> None:
     os.replace(tmp, LIB_PATH)
 
 
-def _seed() -> list:
-    """First run: routes from the repository's routes/ folder."""
-    items = []
-    if not os.path.isdir(SEED_DIR):
-        return items
-    komoot = {}
-    try:
-        with open(os.path.join(SEED_DIR, "routes.json"), encoding="utf-8") as f:
-            komoot = json.load(f)
-    except Exception:
-        pass
-    for fn in sorted(os.listdir(SEED_DIR)):
-        if not fn.lower().endswith(".gpx"):
-            continue
-        rid = secrets.token_hex(6)
-        shutil.copyfile(os.path.join(SEED_DIR, fn), os.path.join(GPX_DIR, f"{rid}.gpx"))
-        items.append({
-            "id": rid,
-            "name": os.path.splitext(fn)[0].replace("_", " "),
-            "komoot": komoot.get(fn, ""),
-            "added_at": datetime.now().isoformat(timespec="seconds"),
-            "last_aid": None,
-            "analyzed_at": None,
-        })
-    logger.info("route_library: populated from routes/ — %d routes", len(items))
-    return items
+class ActiveLimitError(Exception):
+    """The active list is full (MAX_ACTIVE)."""
 
 
-def _load_or_seed() -> list:
-    items = _read()
-    if items is None:
-        items = _seed()
-        _write(items)
-    return items
+def _load() -> list:
+    return _read() or []
+
+
+def active_count(items: list) -> int:
+    return sum(1 for r in items if not r.get("archived"))
 
 
 def list_routes() -> List[dict]:
     with _locked():
-        return _load_or_seed()
+        return _load()
 
 
 def get(rid: str) -> Optional[dict]:
@@ -116,10 +94,11 @@ def gpx_path(rid: str) -> str:
 
 
 def add(name: str, src_gpx: str, komoot: str = "") -> dict:
-    """Add a route (a copy of the GPX). If a route with the same name already exists,
-    update its track instead of creating a duplicate. Returns the entry."""
+    """Add a route (a copy of the GPX). If the same Komoot tour or a route with the same
+    name already exists, update its track instead of creating a duplicate. A new route
+    goes to the archive when the active list is full. Returns the entry."""
     with _locked():
-        items = _load_or_seed()
+        items = _load()
         same = next((r for r in items if komoot and r.get("komoot") == komoot), None) or \
             next((r for r in items if r["name"].casefold() == name.casefold()), None)
         if same is not None:
@@ -130,9 +109,11 @@ def add(name: str, src_gpx: str, komoot: str = "") -> dict:
             return same
         rid = secrets.token_hex(6)
         shutil.copyfile(src_gpx, os.path.join(GPX_DIR, f"{rid}.gpx"))
-        item = {"id": rid, "name": name, "komoot": komoot,
-                "added_at": datetime.now().isoformat(timespec="seconds"),
-                "last_aid": None, "analyzed_at": None}
+        now = datetime.now().isoformat(timespec="seconds")
+        full = active_count(items) >= MAX_ACTIVE
+        item = {"id": rid, "name": name, "komoot": komoot, "added_at": now,
+                "last_aid": None, "analyzed_at": None,
+                "archived": full, "archived_at": now if full else None}
         items.append(item)
         _write(items)
         return item
@@ -140,7 +121,7 @@ def add(name: str, src_gpx: str, komoot: str = "") -> dict:
 
 def rename(rid: str, name: str) -> Optional[dict]:
     with _locked():
-        items = _load_or_seed()
+        items = _load()
         for r in items:
             if r["id"] == rid:
                 r["name"] = name
@@ -149,9 +130,27 @@ def rename(rid: str, name: str) -> Optional[dict]:
     return None
 
 
+def set_archived(rid: str, archived: bool) -> Optional[dict]:
+    """Move a route to / from the archive. Raises ActiveLimitError when un-archiving
+    into a full active list. Returns the entry or None if not found."""
+    with _locked():
+        items = _load()
+        r = next((x for x in items if x["id"] == rid), None)
+        if r is None:
+            return None
+        if bool(r.get("archived")) == archived:
+            return r
+        if not archived and active_count(items) >= MAX_ACTIVE:
+            raise ActiveLimitError()
+        r["archived"] = archived
+        r["archived_at"] = datetime.now().isoformat(timespec="seconds") if archived else None
+        _write(items)
+        return r
+
+
 def remove(rid: str) -> bool:
     with _locked():
-        items = _load_or_seed()
+        items = _load()
         keep = [r for r in items if r["id"] != rid]
         if len(keep) == len(items):
             return False
@@ -166,7 +165,7 @@ def remove(rid: str) -> bool:
 def set_analysis(rid: str, aid: str) -> None:
     """Record the route's latest analysis (for the summary and the Mini App)."""
     with _locked():
-        items = _load_or_seed()
+        items = _load()
         for r in items:
             if r["id"] == rid:
                 r["last_aid"] = aid

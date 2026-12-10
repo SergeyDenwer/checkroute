@@ -27,6 +27,10 @@ snapshot is kept separately.
 
 `data/` holds persistent data (never delete); `cache/` is disposable.
 
+Saved routes are active (at most `MAX_ACTIVE_ROUTES`, default 10 — the batch refresh
+recomputes them) or archived (kept, recomputed only on request). A route added while
+the active list is full goes to the archive.
+
 ## API
 
 Every `/api/*` endpoint except login and health requires either
@@ -42,11 +46,11 @@ Every `/api/*` endpoint except login and health requires either
 | POST | `/api/analyze/gpx` multipart `file, name?, save?` | → job |
 | GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
 | GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
-| GET | `/api/library` | saved routes with per-day verdicts, `fresh` |
+| GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`; `active` / `max_active` |
 | POST | `/api/library` `{aid, name?}` | save an analysed GPX |
-| PATCH | `/api/library/{id}` `{name}` | rename |
+| PATCH | `/api/library/{id}` `{name?, archived?}` | rename / archive (409 when the active list is full) |
 | DELETE | `/api/library/{id}` | delete |
-| POST | `/api/library/refresh` `{route_id?, force?}` | recompute stale routes → job |
+| POST | `/api/library/refresh` `{route_id?, force?}` | recompute stale active routes (or one route) → job |
 
 Job lifecycle: `queued → running → done | error`. While the app is open it
 polls `/api/jobs/{id}`; on completion the server sends a push (`data.job_id`,

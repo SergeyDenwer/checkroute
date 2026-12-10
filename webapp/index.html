@@ -445,7 +445,7 @@ async function openList(tab) {
   $("items").innerHTML = `<div class="empty">Загружаю…</div>`;
   try {
     if (listTab === "routes") {
-      LIB = (await api("/api/library")).items;
+      LIB = (await api("/api/library")).items.filter(r => !r.archived);   // archive lives in the app
       renderLibrary();
     } else {
       renderRecent((await api("/api/analyses")).items);

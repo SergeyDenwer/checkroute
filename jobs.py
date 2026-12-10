@@ -41,7 +41,7 @@ _refresh_lock = threading.Lock()     # one library refresh at a time
 def _new(kind: str, user: str, name: str = "") -> dict:
     job = {"id": secrets.token_hex(6), "kind": kind, "user": user, "name": name,
            "status": "queued", "stage": "В очереди", "progress": 0.0,
-           "aid": None, "route_id": None, "routes_done": 0, "routes_total": 0,
+           "aid": None, "route_id": None, "archived": None, "routes_done": 0, "routes_total": 0,
            "failed": [], "error": None,
            "created_at": time.time(), "finished_at": None}
     with _lock:
@@ -116,6 +116,7 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             item = route_library.add(name, gpx_path, komoot=komoot)
             route_library.set_analysis(item["id"], aid)
             route_id = item["id"]
+            _update(job, archived=bool(item.get("archived")))
         _update(job, aid=aid, route_id=route_id, stage="Готово")
         day = card.map_data.days[0] if card.map_data.days else None
         verdict = pipeline.VERDICT_LABELS.get(day.level, "") if day else ""
@@ -145,8 +146,9 @@ def _run_refresh(job, route_id, force):
     _update(job, status="running", stage="Жду другой пересчёт" if _refresh_lock.locked() else "Начинаю")
     with _refresh_lock:
         try:
+            # batch refresh covers active routes only; a single route_id may be archived
             routes = [r for r in route_library.list_routes()
-                      if (route_id is None or r["id"] == route_id)
+                      if (r["id"] == route_id if route_id else not r.get("archived"))
                       and (force or not pipeline.is_fresh(r))]
             if route_id and routes:
                 _update(job, name=routes[0]["name"])

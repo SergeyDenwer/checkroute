@@ -242,9 +242,10 @@ def _aware(ts: str | None) -> str | None:
 
 @app.get("/api/library")
 def library(user: dict = Depends(require_user)):
-    """"My routes" with per-day verdicts from the latest analysis."""
+    """"My routes" with per-day verdicts from the latest analysis, plus the active limit."""
     items = []
-    for r in route_library.list_routes():
+    routes = route_library.list_routes()
+    for r in routes:
         p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
         items.append({
             "id": r["id"],
@@ -253,11 +254,14 @@ def library(user: dict = Depends(require_user)):
             "aid": r.get("last_aid") if p else None,
             "analyzed_at": _aware(r.get("analyzed_at")) if p else None,
             "fresh": bool(p) and pipeline.is_fresh(r),
+            "archived": bool(r.get("archived")),
+            "archived_at": _aware(r.get("archived_at")),
             "length_km": p.get("length_km") if p else None,
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in p["days"]] if p else [],
         })
-    return {"items": items}
+    return {"items": items, "active": route_library.active_count(routes),
+            "max_active": route_library.MAX_ACTIVE}
 
 
 class LibraryAdd(BaseModel):
@@ -281,18 +285,28 @@ def library_add(body: LibraryAdd, user: dict = Depends(require_user)):
 
 
 class LibraryPatch(BaseModel):
-    name: str
+    name: str | None = None
+    archived: bool | None = None
 
 
 @app.patch("/api/library/{rid}")
-def library_rename(rid: str, body: LibraryPatch, user: dict = Depends(require_user)):
-    name = body.name.strip()[:120]
-    if not name:
-        raise HTTPException(status_code=400, detail="Пустое название")
-    item = route_library.rename(rid, name)
-    if item is None:
+def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_user)):
+    """Rename and/or move to / from the archive."""
+    if route_library.get(rid) is None:
         raise HTTPException(status_code=404, detail="Маршрут не найден")
-    return item
+    if body.name is not None:
+        name = body.name.strip()[:120]
+        if not name:
+            raise HTTPException(status_code=400, detail="Пустое название")
+        route_library.rename(rid, name)
+    if body.archived is not None:
+        try:
+            route_library.set_archived(rid, body.archived)
+        except route_library.ActiveLimitError:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Активных маршрутов уже {route_library.MAX_ACTIVE} — сначала отправь в архив другой")
+    return route_library.get(rid)
 
 
 @app.delete("/api/library/{rid}")
