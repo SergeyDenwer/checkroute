@@ -983,9 +983,11 @@ def _percentile_of_last(values: list):
     return round(100 * sum(1 for v in past if v < last) / len(past))
 
 
-def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> list:
-    """По точкам: {"moisture": [суточные средние слоя 1–3 см, …, сегодня],
-    "soil_t_min_today": мин. температура почвы на 6 см сегодня} (или None)."""
+def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS,
+                         days_ahead: int = 7) -> list:
+    """По точкам: {"by_date": {дата: средняя за сутки влажность слоя 1–3 см, м³/м³},
+    "today": дата «сегодня» по поясу точки, "soil_t_min_today": мин. t почвы на 6 см
+    сегодня} (или None). История — days_back дней, прогноз — days_ahead дней."""
     if not lat_lon_pairs:
         return []
     cells, index = _group_by_cell(lat_lon_pairs, SOIL_REF_CELL_DEG)
@@ -994,7 +996,7 @@ def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> 
         "longitude": ",".join(str(lon) for lat, lon in cells),
         "hourly": "soil_moisture_1_to_3cm,soil_temperature_6cm",
         "past_days": days_back,
-        "forecast_days": 1,
+        "forecast_days": days_ahead,
         "temporal_resolution": "hourly_6",
         "timezone": "auto",
     }
@@ -1006,50 +1008,89 @@ def fetch_soil_reference(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> 
     for d in data:
         h = d.get("hourly") or {}
         by_day = defaultdict(list)
-        temps_today = []
         times = h.get("time") or []
-        today = times[-1][:10] if times else None
+        # «сегодня» — по поясу точки (сервер может быть в другом)
+        today = (datetime.utcnow() + timedelta(seconds=d.get("utc_offset_seconds", 0))).date().isoformat()
+        temps_today = []
         for t, m, temp in zip(times, h.get("soil_moisture_1_to_3cm") or [],
                               h.get("soil_temperature_6cm") or []):
             if m is not None:
                 by_day[t[:10]].append(m)
             if t[:10] == today and temp is not None:
                 temps_today.append(temp)
-        days = sorted(by_day)
         per_cell.append({
-            "moisture": [sum(by_day[k]) / len(by_day[k]) for k in days],
+            "by_date": {k: sum(v) / len(v) for k, v in by_day.items()},
+            "today": today,
             "soil_t_min_today": min(temps_today) if temps_today else None,
         })
     return [per_cell[i] if i < len(per_cell) else None for i in index]
 
 
-def soil_second_opinion(results: list):
-    """Сверка нашего состояния с моделью почвы Open-Meteo по грунтовым точкам.
-    Возвращает {"om_pct", "our_pct", "soil_t_min", "agree", "text"} или None."""
-    pts = [r for r in results if r.get("index_history")]
-    if not pts:
+def relative_wetness(value, past: list):
+    """Насколько value мокрее прошлых значений: доля прошлых дней, которые суше, %.
+    Единая шкала для нашей модели и Open-Meteo (у них разные абсолютные единицы)."""
+    past = [v for v in past if v is not None]
+    if value is None or len(past) < 10:
         return None
+    return round(100 * sum(1 for v in past if v < value) / len(past))
+
+
+def om_relative(ref, date: str):
+    """Относительная влажность Open-Meteo для точки на дату (сравнение с историей до сегодня)."""
+    if not ref:
+        return None
+    past = [v for k, v in ref["by_date"].items() if k < ref["today"]]
+    return relative_wetness(ref["by_date"].get(date), past)
+
+
+def our_relative(index_history: list, index_value):
+    """То же для нашей модели: индекс дня против истории индекса (без сегодня)."""
+    if not index_history:
+        return None
+    return relative_wetness(index_value, index_history[:-1])
+
+
+def fetch_soil_reference_for(results: list) -> list:
+    """Open-Meteo по грунтовым точкам results (тот же порядок); None, если не вышло."""
     try:
-        ref = fetch_soil_reference([(r["lat"], r["lon"]) for r in pts])
+        return fetch_soil_reference([(r["lat"], r["lon"]) for r in results])
     except WeatherLimitError:
         return None   # не ради второго мнения тратить последние запросы
     except Exception as e:
-        logger.warning("soil_second_opinion: %s", e)
+        logger.warning("soil reference: %s", e)
         return None
 
-    om = [_percentile_of_last(x["moisture"]) for x in ref if x]
-    ours = [_percentile_of_last(r["index_history"]) for r in pts]
-    om = [v for v in om if v is not None]
-    ours = [v for v in ours if v is not None]
+
+AGREE_PCT = 30   # расхождение моделей больше этого — «не сходится»
+
+
+def soil_second_opinion(results: list, ref: list = None):
+    """Сверка нашего состояния с моделью почвы Open-Meteo по грунтовым точкам на сегодня.
+    ref — результат fetch_soil_reference_for(results) (если None — запросит сам).
+    Возвращает {"om_pct", "our_pct", "soil_t_min", "agree", "text"} или None."""
+    if ref is None:
+        ref = fetch_soil_reference_for(results)
+    if not ref:
+        return None
+    om, ours = [], []
+    for r, x in zip(results, ref):
+        if not r.get("index_history") or not x:
+            continue
+        o = om_relative(x, x["today"])
+        u = _percentile_of_last(r["index_history"])
+        if o is not None:
+            om.append(o)
+        if u is not None:
+            ours.append(u)
     if not om or not ours:
         return None
     om_pct, our_pct = round(sum(om) / len(om)), round(sum(ours) / len(ours))
     temps = [x["soil_t_min_today"] for x in ref if x and x["soil_t_min_today"] is not None]
     soil_t_min = min(temps) if temps else None
-    agree = abs(om_pct - our_pct) <= 30
+    agree = abs(om_pct - our_pct) <= AGREE_PCT
 
     text = (f"🛰 Open-Meteo: почва сегодня влажнее, чем {om_pct}% дней за {HISTORY_DAYS} дн. "
-            f"(у нас {our_pct}%) — " + ("сходится" if agree else "расходится, прогноз менее надёжен"))
+            f"(у нас {our_pct}%) — " + ("сходится" if agree else "расходится"))
     if soil_t_min is not None and soil_t_min <= 0:
         text += f"; почва на 6 см до {soil_t_min:.0f}°C"
     return {"om_pct": om_pct, "our_pct": our_pct, "soil_t_min": soil_t_min,

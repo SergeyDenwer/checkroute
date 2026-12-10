@@ -81,6 +81,8 @@ def build_payload(route_name: str, card_data) -> dict:
             "statuses": day.statuses,
             "moisture": day.moisture,
             "phases": day.phases,
+            "our_rel": day.our_rel,
+            "om_rel": day.om_rel,
             "stretches": [_stretch_json(st, stretch_trend(md, n, st)) for st in stretches],
         })
 
@@ -168,7 +170,9 @@ def map_data_from_payload(p: dict) -> RouteMapData:
     days = [MapDay(date=d["date"], label=d["label"], level=d["level"],
                    statuses=d["statuses"], rain_mm=d.get("rain_mm", 0.0),
                    moisture=d.get("moisture", []),
-                   phases=d.get("phases", [])) for d in p["days"]]
+                   phases=d.get("phases", []),
+                   our_rel=d.get("our_rel", []),
+                   om_rel=d.get("om_rel", [])) for d in p["days"]]
     today = days[0].statuses if days else []
     return RouteMapData(
         track=[(t[0], t[1]) for t in p["track"]],

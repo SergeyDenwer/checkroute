@@ -40,6 +40,9 @@ from trail_moisture_v4 import (
     fetch_aspect_batch,
     fetch_clay_batch,
     soil_second_opinion,
+    fetch_soil_reference_for,
+    our_relative,
+    om_relative,
     compute_slopes_for_sampled,
     apply_surface_modifiers,
     simulate_moisture,
@@ -532,7 +535,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     # и состояние каждой точки по дням для карты (сегодня + 6 дней)
     forecast_rows = []
     forecast_info = forecast_trail_drying(results, verbose=False)
-    second_opinion = await asyncio.to_thread(soil_second_opinion, results)
+    soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results)
+    second_opinion = soil_second_opinion(results, soil_ref) if soil_ref else None
     if second_opinion:
         logger.info("second opinion: %s", second_opinion)
     today = datetime.now().date()
@@ -574,6 +578,8 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
                                        statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
                                        moisture=moisture, phases=phases))
 
+    _fill_model_layers(map_days, results, soil_ref)
+
     card_data = RouteCardData(
         route_name=route_name or "Маршрут",
         length_km=round(total_distance, 1),
@@ -601,6 +607,21 @@ async def _analyze_gpx(gpx_path: str, message, route_name: str = ""):
     )
 
     return card_data, None
+
+
+def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
+    """Слои «наша модель / Open-Meteo» для Mini App: по каждой грунтовой точке и дню —
+    насколько мокрее обычного (процентиль за 45 дней) по каждой модели."""
+    for day in map_days:
+        n = len(day.statuses)
+        day.our_rel, day.om_rel = [None] * n, [None] * n
+        for k, r in enumerate(results):
+            i = r["idx"]
+            m = day.moisture[i] if i < len(day.moisture) else None
+            if m is not None:
+                day.our_rel[i] = our_relative(r.get("index_history"), m / 100)
+            if soil_ref and k < len(soil_ref):
+                day.om_rel[i] = om_relative(soil_ref[k], day.date)
 
 
 class _QuietMsg:

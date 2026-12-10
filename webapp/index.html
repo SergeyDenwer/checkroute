@@ -64,6 +64,12 @@
     display: flex; align-items: center; justify-content: center; font-size: 14px; }
   .st small { color: var(--hint); display: block; }
   .ok { padding: 10px 6px; color: var(--hint); }
+  .modes { display: flex; margin: 0 16px 8px; background: var(--sec-bg); border-radius: 9px; padding: 2px; }
+  .modes button { flex: 1; border: 0; background: none; color: var(--text); font: inherit; font-size: 13px;
+    padding: 6px 4px; border-radius: 7px; cursor: pointer; }
+  .modes button.sel { background: var(--bg); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+  .explain { padding: 6px 6px 2px; font-size: 13px; color: var(--hint); line-height: 1.4; }
+  .explain b { color: var(--text); }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 10px 6px 4px; color: var(--hint);
     font-size: 12px; border-top: 1px solid var(--sec-bg); }
   .legend i { display: inline-block; width: 16px; height: 5px; border-radius: 3px; margin-right: 5px;
@@ -114,6 +120,9 @@
   <div class="grip" id="grip"><div class="handle"></div></div>
   <div class="days" id="days"></div>
   <div class="verdict" id="verdict"></div>
+  <div class="modes" id="modes" hidden>
+    <button data-mode="ours">Наша модель</button><button data-mode="om">Open-Meteo</button><button data-mode="diff">Разница</button>
+  </div>
   <div class="body" id="body"></div>
 </div>
 
@@ -128,6 +137,17 @@ if (tg) { tg.ready(); tg.expand(); }
 
 const COLORS = { dry: "#34D399", wet: "#FBBF24", mud: "#F97316", swamp: "#EF4444",
                  paved: "#8C9199", nodata: "#CCCCCC" };
+// Режимы карты: наша разметка / Open-Meteo / где модели расходятся.
+// Обе модели сравниваем по общей шкале «мокрее, чем X% дней за 45 дн.» (у них разные единицы).
+const REL_BUCKETS = [   // для режима Open-Meteo: [верхняя граница, ключ, цвет, подпись]
+  [25, "r0", "#D6B85A", "суше обычного"],
+  [60, "r1", "#8FD3F0", "как обычно"],
+  [85, "r2", "#4C8FD6", "мокрее обычного"],
+  [101, "r3", "#1E4FA8", "очень мокро"],
+];
+const DIFF = { wetter: ["#2563EB", "Open-Meteo мокрее"], drier: ["#F59E0B", "Open-Meteo суше"],
+               same: ["#E5E7EB", "сходится"] };
+const DIFF_PCT = 30;    // как AGREE_PCT в trail_moisture_v4
 const LEVEL_COLORS = { 4: "#34D399", 3: "#FBBF24", 2: "#F97316", 1: "#EF4444", 0: "#3EA1F4" };
 const LEVEL_EMOJI = { 4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧" };
 const STATUS_RU = { dry: "сухо", wet: "влажно", mud: "грязь", swamp: "месиво",
@@ -161,6 +181,7 @@ map.setView([41.7, 44.8], 9);
 
 let A = null;          // текущий анализ
 let dayIdx = 0;
+let mode = ["om", "diff"].includes(params.get("mode")) ? params.get("mode") : "ours";  // ours | om | diff
 let layer = L.layerGroup().addTo(map);
 
 function hav(a, b) {
@@ -198,10 +219,31 @@ function marker(latlng, html, cls, size, z) {
                       iconSize: [size, size], iconAnchor: [size / 2, size / 2] }) });
 }
 
+const hasLayers = () => A && A.days.some(d => (d.om_rel || []).some(v => v != null));
+
+// Ключ цвета точки i в текущем режиме (асфальт и «нет данных» — как в нашей разметке)
+function pointKey(day, i) {
+  const s = day.statuses[i] || "nodata";
+  if (mode === "ours" || s === "paved" || s === "nodata") return s;
+  const om = (day.om_rel || [])[i], ours = (day.our_rel || [])[i];
+  if (mode === "om") {
+    if (om == null) return "nodata";
+    return REL_BUCKETS.find(b => om < b[0])[1];
+  }
+  if (om == null || ours == null) return "nodata";
+  return om - ours > DIFF_PCT ? "wetter" : ours - om > DIFF_PCT ? "drier" : "same";
+}
+function keyColor(k) {
+  if (COLORS[k]) return COLORS[k];
+  if (DIFF[k]) return DIFF[k][0];
+  const b = REL_BUCKETS.find(b => b[1] === k);
+  return b ? b[2] : COLORS.nodata;
+}
+
 function drawDay() {
   layer.clearLayers();
   const day = A.days[dayIdx];
-  const st = (t) => day.statuses[t[2]] || "nodata";
+  const st = (t) => pointKey(day, t[2]);
   const latlngs = A.track.map(t => [t[0], t[1]]);
 
   L.polyline(latlngs, { color: "#141414", weight: 10, opacity: .85, interactive: false }).addTo(layer);
@@ -213,7 +255,7 @@ function drawDay() {
     let j = i;
     while (j + 1 < A.track.length && st(A.track[j + 1]) === s) j++;
     const end = Math.min(j + 1, A.track.length - 1);
-    L.polyline(latlngs.slice(i, end + 1), { color: COLORS[s] || COLORS.nodata, weight: 6,
+    L.polyline(latlngs.slice(i, end + 1), { color: keyColor(s), weight: 6,
       dashArray: s === "nodata" ? "8 6" : null, lineCap: "round" }).addTo(layer);
     i = end > i ? end : i + 1;
   }
@@ -228,8 +270,8 @@ function drawDay() {
     const p = pointAtKm(km);
     marker([p.lat, p.lon], km, "km", 24).addTo(layer);
   }
-  // Худшие участки
-  day.stretches.forEach((s, n) => {
+  // Худшие участки (только в нашей разметке — номера ссылаются на список ниже)
+  if (mode === "ours") day.stretches.forEach((s, n) => {
     const p = pointAtKm((s.start_km + s.end_km) / 2);
     marker([p.lat, p.lon], n + 1, "mk", 30, 1000)
       .setIcon(L.divIcon({ className: "", iconSize: [30, 30], iconAnchor: [15, 15],
@@ -262,6 +304,9 @@ function showPoint(latlng) {
   bits.push(`<span style="color:var(--hint)">${esc(meta.join(" · "))}</span>`);
   const m = (day.moisture || [])[i];
   if (m != null) bits.push(`влажность ${m}%`);
+  const our = (day.our_rel || [])[i], om = (day.om_rel || [])[i];
+  if (our != null || om != null)
+    bits.push(`мокрее обычного: у нас ${our ?? "—"}% · Open-Meteo ${om ?? "—"}%`);
   const ph = (day.phases || [])[i];
   if (ph === "frozen") bits.push("❄️ мёрзлый грунт — держит");
   if (ph === "snow") bits.push("🌨 под снегом");
@@ -307,6 +352,10 @@ function renderSheet() {
   $("verdict").innerHTML = `<span class="vbadge" style="background:${LEVEL_COLORS[day.level]}">${esc(day.verdict)}</span>` +
     `<span class="vnote">${note}</span>` + (soText ? `<div class="vsecond">${soText}</div>` : "");
 
+  $("modes").hidden = !hasLayers();
+  $("modes").querySelectorAll("button").forEach(b => b.classList.toggle("sel", b.dataset.mode === mode));
+  if (mode !== "ours" && hasLayers()) { $("body").innerHTML = modelsBody(day); return; }
+
   const names = { mud: "грязь", swamp: "месиво" };
   let html = day.stretches.length ? day.stretches.map((s, n) => {
     const spans = s.spans.map(([a, b]) => `км ${a.toFixed(1)}–${b.toFixed(1)}`).join(", ");
@@ -324,6 +373,42 @@ function renderSheet() {
     `<span><i style="background:${COLORS[k]}"></i>${STATUS_RU[k]}</span>`).join("")}</div>`;
   $("body").innerHTML = html;
 }
+
+// Панель для режимов Open-Meteo / Разница: что видно на карте и как это читать
+function modelsBody(day) {
+  const soil = day.statuses.map((s, i) => i).filter(i => !["paved", "nodata"].includes(day.statuses[i]));
+  const keys = soil.map(i => pointKey(day, i)).filter(k => k !== "nodata");
+  const pct = k => keys.length ? Math.round(100 * keys.filter(x => x === k).length / keys.length) : 0;
+  let html, legend;
+  if (mode === "om") {
+    const vals = soil.map(i => (day.om_rel || [])[i]).filter(v => v != null);
+    const avg = vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : null;
+    html = `<div class="explain">По модели Open-Meteo почва ${esc(day.label)} ` +
+      (avg == null ? "— нет данных" : `<b>мокрее, чем ${avg}% дней</b> за последние 45`) + `.<br>` +
+      `Это не «грязь/сухо», а сравнение с обычным для этого места. Сетка ~10 км: покрытие, лес и уклон модель не знает.</div>`;
+    legend = REL_BUCKETS.map(b => [b[2], b[3]]);
+  } else {
+    html = `<div class="explain">Где Open-Meteo считает почву заметно мокрее или суше нашей модели ` +
+      `(обе — относительно обычного за 45 дней).<br>` +
+      `<b>Open-Meteo мокрее ${pct("wetter")}%</b> грунта · суше ${pct("drier")}% · сходится ${pct("same")}%.<br>` +
+      (pct("wetter") > 30 ? "Грязи может оказаться больше, чем на нашей карте." :
+       pct("drier") > 30 ? "Может оказаться суше, чем на нашей карте." : "Модели в целом согласны.") +
+      `</div>`;
+    legend = Object.values(DIFF);
+  }
+  legend.push([COLORS.paved, "асфальт"]);
+  return html + `<div class="legend">${legend.map(([c, t]) =>
+    `<span><i style="background:${c}"></i>${esc(t)}</span>`).join("")}</div>`;
+}
+
+$("modes").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b || b.dataset.mode === mode) return;
+  mode = b.dataset.mode;
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  map.closePopup();
+  drawDay();
+});
 
 $("days").addEventListener("click", (e) => {
   const b = e.target.closest(".day");
@@ -453,6 +538,7 @@ async function loadAnalysis(id, day) {
     return;
   }
   dayIdx = Math.min(Math.max(0, day || 0), A.days.length - 1);
+  if (!hasLayers()) mode = "ours";    // старые анализы — без слоёв Open-Meteo
   const when = new Date(A.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   $("routeName").textContent = A.route_name;
   $("routeMeta").textContent = `${A.length_km.toFixed(1)} км · анализ ${when}`;

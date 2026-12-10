@@ -96,6 +96,9 @@ class MapDay:
     rain_mm:  float = 0.0         # средние осадки по маршруту за день
     moisture: List[Optional[int]] = field(default_factory=list)  # индекс влажности, % (None — асфальт/нет данных)
     phases:   List[Optional[str]] = field(default_factory=list)  # мерзлота: None | "frozen" | "thaw"
+    # «мокрее, чем X% дней за 45 дн.» по точкам — общая шкала для сравнения моделей
+    our_rel:  List[Optional[int]] = field(default_factory=list)  # наша модель
+    om_rel:   List[Optional[int]] = field(default_factory=list)  # Open-Meteo (сетка ~10 км)
 
 
 def frost_caption(day: "MapDay") -> str:
