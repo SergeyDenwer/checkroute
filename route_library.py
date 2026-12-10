@@ -120,7 +120,8 @@ def add(name: str, src_gpx: str, komoot: str = "") -> dict:
     обновляем его трек, а не плодим дубль. Возвращает запись."""
     with _locked():
         items = _load_or_seed()
-        same = next((r for r in items if r["name"].casefold() == name.casefold()), None)
+        same = next((r for r in items if komoot and r.get("komoot") == komoot), None) or \
+            next((r for r in items if r["name"].casefold() == name.casefold()), None)
         if same is not None:
             shutil.copyfile(src_gpx, os.path.join(GPX_DIR, f"{same['id']}.gpx"))
             if komoot:
@@ -135,6 +136,17 @@ def add(name: str, src_gpx: str, komoot: str = "") -> dict:
         items.append(item)
         _write(items)
         return item
+
+
+def rename(rid: str, name: str) -> Optional[dict]:
+    with _locked():
+        items = _load_or_seed()
+        for r in items:
+            if r["id"] == rid:
+                r["name"] = name
+                _write(items)
+                return r
+    return None
 
 
 def remove(rid: str) -> bool:
