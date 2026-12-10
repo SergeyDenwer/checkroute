@@ -52,9 +52,11 @@
   .day.sel { background: var(--accent); color: var(--accent-text); }
   .day.sel small { color: var(--accent-text); opacity: .8; }
 
-  .verdict { display: flex; align-items: center; gap: 10px; padding: 2px 16px 10px; }
+  .verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 2px 16px 10px; }
+  .vbadge { flex: none; }
   .vbadge { padding: 4px 10px; border-radius: 9px; color: #fff; font-weight: 700; font-size: 14px; }
-  .vnote { color: var(--hint); font-size: 13px; }
+  .vnote { color: var(--hint); font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vsecond { flex-basis: 100%; color: var(--hint); font-size: 12px; margin-top: -4px; }
   .body { overflow-y: auto; padding: 0 12px; }
   .st { display: flex; gap: 10px; align-items: center; padding: 9px 6px; border-top: 1px solid var(--sec-bg);
     cursor: pointer; }
@@ -292,12 +294,18 @@ function renderSheet() {
   const notes = [];
   if (share("frozen")) notes.push(`❄️ мёрзло ${share("frozen")}%`);
   if (share("snow")) notes.push(`🌨 снег ${share("snow")}%`);
-  if (share("frozen_am")) notes.push(`🌅 мёрзло только утром ${share("frozen_am")}%`);
+  if (share("frozen_am")) notes.push(`🌅 только утром ${share("frozen_am")}%`);
   if (share("thaw")) notes.push(`🫠 оттаивает ${share("thaw")}%`);
-  if (dayIdx === 0 && A.second_opinion && A.second_opinion.text) notes.push(esc(A.second_opinion.text));
   if (notes.length) note = [note, ...notes].filter(Boolean).join(" · ");
+  // Вторая модель — только если не согласна с нашей, и сразу что это значит
+  const so = A.second_opinion;
+  let soText = "";
+  if (dayIdx === 0 && so && so.agree === false) {
+    soText = so.om_pct > so.our_pct ? "🛰 Open-Meteo: почва мокрее, грязи может быть больше"
+                                    : "🛰 Open-Meteo: почва суше, может оказаться лучше";
+  }
   $("verdict").innerHTML = `<span class="vbadge" style="background:${LEVEL_COLORS[day.level]}">${esc(day.verdict)}</span>` +
-    `<span class="vnote">${note}</span>`;
+    `<span class="vnote">${note}</span>` + (soText ? `<div class="vsecond">${soText}</div>` : "");
 
   const names = { mud: "грязь", swamp: "месиво" };
   let html = day.stretches.length ? day.stretches.map((s, n) => {
