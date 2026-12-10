@@ -522,7 +522,10 @@ def simulate_forecast(initial_state, forecast_data, soil_params):
         # Skip days already run through history (usually today)
         if last_date is not None and daily["time"][i] <= last_date:
             continue
-        temp_mean  = ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
+        # daily mean, as in the history; (max+min)/2 only as a fallback
+        means = daily.get("temperature_2m_mean") or []
+        temp_mean = means[i] if i < len(means) and means[i] is not None else \
+            ((daily["temperature_2m_max"][i] or 0) + (daily["temperature_2m_min"][i] or 0)) / 2
         wind_speed = (winds[i] if i < len(winds) else None) or None
         frost, phase = _update_frost(frost, temp_mean, snow_cover, daily["temperature_2m_max"][i])
         surface_moisture, snow_cover, wet_index, stage2_days = _simulate_day(
@@ -767,123 +770,192 @@ def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
     return cells, index
 
 
-# Per-cell weather is cached on disk: overlapping routes and a repeated
-# /batch within a few hours do not spend Open-Meteo requests.
-WEATHER_CACHE_TTL_S = int(os.getenv("WEATHER_CACHE_TTL_MIN", "120")) * 60
+# ── Weather cache ──────────────────────────────────────────────────────────────
+# Per ~1 km cell (see _group_by_cell) the model needs HISTORY_DAYS of daily weather
+# up to today, the forecast for the next days and the precipitation of the next hours.
+#
+#   history  — days older than RECENT_DAYS: final, stored per cell and never refetched;
+#              each day only the missing days are fetched (archive API).
+#   recent   — the last RECENT_DAYS, today and FORECAST_DAYS ahead + hourly precipitation
+#              for the next hours, in one forecast-API request (past_days/forecast_days).
+#              Recent days are still revised by Open-Meteo and the forecast changes,
+#              so this part is refetched after RECENT_TTL_S.
+#
+# Open-Meteo counts every location (and every ~2 weeks of data) as a call; before this,
+# each refresh refetched 45 days of history — ~5 calls per cell, now ~1.
+RECENT_DAYS = 7
+FORECAST_DAYS = 7
+RECENT_TTL_S = int(os.getenv("WEATHER_RECENT_TTL_MIN", "60")) * 60
+HISTORY_KEEP_DAYS = 90
+# History source. "historical" — the Historical Forecast API: archived runs of the same
+# high-resolution models (ICON/ECMWF IFS, ~7–9 km) as the forecast, so history, recent
+# days and forecast come from one model family without a seam. "archive" — ERA5-based
+# reanalysis (~25 km): colder and snowier than the forecast models in the mountains here.
+HISTORY_SOURCE = os.getenv("WEATHER_HISTORY_SOURCE", "historical")
+HISTORY_URLS = {
+    "historical": "https://historical-forecast-api.open-meteo.com/v1/forecast",
+    "archive": "https://archive-api.open-meteo.com/v1/archive",
+}
+WEATHER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "weather")
+
+DAILY_VARS = [
+    "temperature_2m_mean", "temperature_2m_max", "temperature_2m_min",
+    "rain_sum", "snowfall_sum", "et0_fao_evapotranspiration", "wind_speed_10m_mean",
+]
+HOURLY_VARS = ["rain", "showers", "snowfall"]
+NOW_PAST_HOURS, NOW_FORECAST_HOURS = 1, 6    # enough for "now + 2 h" for RECENT_TTL_S
+MAX_LOCATIONS_PER_REQUEST = 50
 
 
-def _weather_cache_file(kind: str, lat: float, lon: float, days: int) -> str:
-    ix, iy = round(lat / WEATHER_CELL_DEG), round(lon / WEATHER_CELL_DEG)
-    return os.path.join(STATIC_CACHE_DIR, "weather", f"{kind}_{days}_{ix}_{iy}.json")
+def _cell_key(lat: float, lon: float) -> str:
+    return f"{round(lat / WEATHER_CELL_DEG)}_{round(lon / WEATHER_CELL_DEG)}"
 
 
-def _cached_by_cell(kind: str, cells: list, days: int, fetch_net) -> list:
-    """Per-cell data: fresh entries from the cache, the rest in a single request."""
-    import time as _time
-    out = [None] * len(cells)
-    missing = []
-    today = datetime.now().strftime("%Y-%m-%d")
-    for i, (lat, lon) in enumerate(cells):
-        path = _weather_cache_file(kind, lat, lon, days)
-        try:
-            if _time.time() - os.path.getmtime(path) < WEATHER_CACHE_TTL_S:
-                with open(path, encoding="utf-8") as f:
-                    cached = json.load(f)
-                if cached.get("_day") == today:      # don't carry yesterday's data past midnight
-                    out[i] = cached["data"]
-                    continue
-        except (OSError, ValueError, KeyError):
-            pass
-        missing.append(i)
-    if missing:
-        fresh = fetch_net([cells[i] for i in missing], days)
-        for i, d in zip(missing, fresh):
-            out[i] = d
-            path = _weather_cache_file(kind, *cells[i], days)
-            try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump({"_day": today, "data": d}, f)
-                os.replace(tmp, path)
-            except OSError as e:
-                logger.warning("weather cache write failed: %s", e)
-    logger.info("weather %s: %d cells, %d from cache", kind, len(cells), len(cells) - len(missing))
+def _read_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: str, value) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("weather cache write failed: %s", e)
+
+
+def _om_batch(url: str, cells: list, params: dict) -> list:
+    """Open-Meteo request for many locations (chunked); responses in the same order."""
+    out = []
+    for i in range(0, len(cells), MAX_LOCATIONS_PER_REQUEST):
+        chunk = cells[i:i + MAX_LOCATIONS_PER_REQUEST]
+        data = _http_get_retry(url, params={
+            "latitude": ",".join(str(lat) for lat, _ in chunk),
+            "longitude": ",".join(str(lon) for _, lon in chunk),
+            "timezone": "auto",
+            "wind_speed_unit": "ms",          # the model works in m/s (default is km/h)
+            **params,
+        }, timeout=60).json()
+        out.extend(data if isinstance(data, list) else [data])
     return out
 
 
-def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = 14) -> list:
-    """Weather history for points; one request per ~1 km cell (see WEATHER_CELL_DEG)."""
+def _recent_for_cells(cells: list) -> list:
+    """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S."""
+    # v2 in the name: wind in m/s
+    out = [None] * len(cells)
+    missing = []
+    for i, (lat, lon) in enumerate(cells):
+        path = os.path.join(WEATHER_DIR, f"recent2_{_cell_key(lat, lon)}.json")
+        try:
+            if time.time() - os.path.getmtime(path) < RECENT_TTL_S:
+                out[i] = _read_json(path)
+        except OSError:
+            pass
+        if out[i] is None:
+            missing.append(i)
+    if missing:
+        fresh = _om_batch("https://api.open-meteo.com/v1/forecast", [cells[i] for i in missing], {
+            "daily": ",".join(DAILY_VARS),
+            "hourly": ",".join(HOURLY_VARS),
+            "past_days": RECENT_DAYS,
+            "forecast_days": FORECAST_DAYS + 1,
+            "past_hours": NOW_PAST_HOURS,
+            "forecast_hours": NOW_FORECAST_HOURS,
+        })
+        for i, d in zip(missing, fresh):
+            out[i] = d
+            _write_json(os.path.join(WEATHER_DIR, f"recent2_{_cell_key(*cells[i])}.json"), d)
+    logger.info("weather recent: %d cells, %d from cache", len(cells), len(cells) - len(missing))
+    return out
+
+
+def _hist_path(cell) -> str:
+    return os.path.join(WEATHER_DIR, f"hist_{HISTORY_SOURCE}_{_cell_key(*cell)}.json")
+
+
+def _history_for_cells(cells: list, need: list) -> list:
+    """Final daily history per cell: {date: {var: value}} covering need[i] = (start, end)
+    (inclusive ISO dates). Missing days are fetched from the archive API, grouped by range."""
+    hist = [(_read_json(_hist_path(c)) or {}) for c in cells]
+    gaps = defaultdict(list)          # (start, end) → cell indexes
+    for i, (start, end) in enumerate(need):
+        d0 = datetime.fromisoformat(start).date()
+        days = [(d0 + timedelta(n)).isoformat()
+                for n in range((datetime.fromisoformat(end).date() - d0).days + 1)]
+        missing = [d for d in days if d not in hist[i]]
+        if missing:
+            gaps[(missing[0], missing[-1])].append(i)
+    fetched = 0
+    for (start, end), idxs in gaps.items():
+        resp = _om_batch(HISTORY_URLS[HISTORY_SOURCE], [cells[i] for i in idxs], {
+            "daily": ",".join(DAILY_VARS), "start_date": start, "end_date": end,
+        })
+        for i, d in zip(idxs, resp):
+            daily = d.get("daily") or {}
+            for k, date in enumerate(daily.get("time") or []):
+                hist[i][date] = {v: (daily.get(v) or [None] * (k + 1))[k] for v in DAILY_VARS}
+            keep_from = (datetime.fromisoformat(need[i][1]).date() - timedelta(HISTORY_KEEP_DAYS)).isoformat()
+            hist[i] = {dt: v for dt, v in hist[i].items() if dt >= keep_from}
+            _write_json(_hist_path(cells[i]), hist[i])
+            fetched += 1
+    logger.info("weather history: %d cells, %d updated in %d requests", len(cells), fetched, len(gaps))
+    return hist
+
+
+def _cell_today(recent: dict) -> str:
+    """Local "today" of a cell: the first day after the RECENT_DAYS past days."""
+    return recent["daily"]["time"][RECENT_DAYS]
+
+
+def _as_daily(rows: list) -> dict:
+    """[(date, {var: value}), ...] → Open-Meteo-like {"time": [...], var: [...]}."""
+    return {"time": [d for d, _ in rows], **{v: [r.get(v) for _, r in rows] for v in DAILY_VARS}}
+
+
+def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> list:
+    """Daily weather for each point from today − days_back to today (inclusive), in the
+    Open-Meteo response shape ({"daily": {...}, "utc_offset_seconds"})."""
     cells, index = _group_by_cell(lat_lon_pairs)
-    data = _cached_by_cell("archive", cells, days_back, _fetch_weather_data_batch_net)
-    return [data[i] for i in index]
+    recent = _recent_for_cells(cells)
+    spans = []                      # per cell: (first day, last history day)
+    for r in recent:
+        today = datetime.fromisoformat(_cell_today(r)).date()
+        spans.append(((today - timedelta(days_back)).isoformat(),
+                      (today - timedelta(RECENT_DAYS + 1)).isoformat()))
+    need = [(a, b) for a, b in spans if a <= b]
+    hist_list = iter(_history_for_cells([c for c, (a, b) in zip(cells, spans) if a <= b], need)) \
+        if need else iter(())
+    per_cell = []
+    for r, (start, hist_end) in zip(recent, spans):
+        h = next(hist_list) if start <= hist_end else {}
+        today = _cell_today(r)
+        rd = r["daily"]
+        rows = sorted((d, v) for d, v in h.items() if start <= d <= hist_end)
+        rows += [(d, {v: rd[v][k] for v in DAILY_VARS})
+                 for k, d in enumerate(rd["time"]) if start <= d <= today]
+        per_cell.append({"daily": _as_daily(rows), "utc_offset_seconds": r.get("utc_offset_seconds", 0)})
+    return [per_cell[i] for i in index]
 
 
-def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = 16) -> list:
-    """Forecast for points; one request per ~1 km cell (see WEATHER_CELL_DEG)."""
+def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = FORECAST_DAYS) -> list:
+    """Daily forecast for each point from today to today + days_ahead (today is included;
+    simulate_forecast skips the days already covered by the history)."""
     cells, index = _group_by_cell(lat_lon_pairs)
-    data = _cached_by_cell("forecast", cells, days_ahead, _fetch_forecast_batch_net)
-    return [data[i] for i in index]
-
-
-def _fetch_weather_data_batch_net(lat_lon_pairs: list, days_back: int = 14) -> list:
-    """
-    Open-Meteo archive API: one request for all points (CSV coordinates).
-    Returns a list of weather dicts in the same order.
-    """
-    if not lat_lon_pairs:
-        return []
-
-    end_date = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-
-    url = "https://archive-api.open-meteo.com/v1/archive"
-    params = {
-        "latitude": ",".join(str(lat) for lat, lon in lat_lon_pairs),
-        "longitude": ",".join(str(lon) for lat, lon in lat_lon_pairs),
-        "start_date": start_date,
-        "end_date": end_date,
-        "daily": ",".join([
-            "temperature_2m_mean",
-            "temperature_2m_max",
-            "rain_sum",
-            "snowfall_sum",
-            "et0_fao_evapotranspiration",
-            "wind_speed_10m_mean",
-        ]),
-        "timezone": "auto",
-    }
-
-    data = _http_get_retry(url, params=params, timeout=60).json()
-    return data if isinstance(data, list) else [data]
-
-
-def _fetch_forecast_batch_net(lat_lon_pairs: list, days_ahead: int = 16) -> list:
-    """
-    Open-Meteo forecast API: one request for all points (CSV coordinates).
-    Returns a list of forecast dicts in the same order.
-    """
-    if not lat_lon_pairs:
-        return []
-
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": ",".join(str(lat) for lat, lon in lat_lon_pairs),
-        "longitude": ",".join(str(lon) for lat, lon in lat_lon_pairs),
-        "daily": ",".join([
-            "temperature_2m_max",
-            "temperature_2m_min",
-            "rain_sum",
-            "snowfall_sum",
-            "et0_fao_evapotranspiration",
-            "wind_speed_10m_mean",
-        ]),
-        "forecast_days": days_ahead,
-        "timezone": "auto",
-    }
-
-    data = _http_get_retry(url, params=params, timeout=60).json()
-    return data if isinstance(data, list) else [data]
+    per_cell = []
+    for r in _recent_for_cells(cells):
+        today = _cell_today(r)
+        rd = r["daily"]
+        rows = [(d, {v: rd[v][k] for v in DAILY_VARS}) for k, d in enumerate(rd["time"]) if d >= today]
+        per_cell.append({"daily": _as_daily(rows[:days_ahead + 1]),
+                         "utc_offset_seconds": r.get("utc_offset_seconds", 0)})
+    return [per_cell[i] for i in index]
 
 
 # ── Second opinion: soil moisture from the Open-Meteo model ───────────────────
@@ -1020,33 +1092,18 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
                              snow_threshold_cm: float = 0.1) -> tuple:
     """
     Is it precipitating right now or in the next 2 hours (current hour + the next 2).
-    One batch request to the Open-Meteo forecast (hourly). Rain and snow are counted separately:
-    precipitation includes snow, and snow below freezing does not soak the ground.
-    Returns (is_raining, rain_mm, is_snowing, snow_cm) — averages over points for 3 hours.
+    Uses the hourly part of the cached recent request (see _recent_for_cells). Rain and
+    snow are counted separately: snow below freezing does not soak the ground.
+    Returns (is_raining, rain_mm, is_snowing, snow_cm) — averages over cells for 3 hours.
     """
     if not lat_lon_pairs:
         return False, 0.0, False, 0.0
-    lat_lon_pairs, _ = _group_by_cell(lat_lon_pairs)
-
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude":  ",".join(str(lat) for lat, lon in lat_lon_pairs),
-        "longitude": ",".join(str(lon) for lat, lon in lat_lon_pairs),
-        "hourly":    "rain,showers,snowfall",
-        "past_days": 1,       # server and route may be in different time zones — ensures the current hour is present
-        "forecast_days": 2,
-        "timezone":  "auto",
-    }
-
+    cells, _ = _group_by_cell(lat_lon_pairs)
     try:
-        data = _http_get_retry(url, params=params, timeout=30).json()
-        if not isinstance(data, list):
-            data = [data]
-
+        data = _recent_for_cells(cells)
         now_utc = datetime.utcnow()
         total_rain = total_snow = 0.0
         valid_points = 0
-
         for point_data in data:
             hourly = point_data.get("hourly", {})
             times = hourly.get("time", [])
@@ -1068,13 +1125,11 @@ def check_current_rain_batch(lat_lon_pairs: list, threshold_mm: float = 0.3,
 
         if valid_points == 0:
             return False, 0.0, False, 0.0
-
         rain = total_rain / valid_points
         snow = total_snow / valid_points
-        logger.info("check_current_rain: rain %.2f mm, snow %.2f cm (3h) across %d points",
+        logger.info("check_current_rain: rain %.2f mm, snow %.2f cm (3h) across %d cells",
                     rain, snow, valid_points)
         return rain >= threshold_mm, rain, snow >= snow_threshold_cm, snow
-
     except WeatherLimitError:
         raise
     except Exception as e:
@@ -1718,7 +1773,7 @@ def forecast_trail_drying(results, verbose=True):
     # Batch forecast request for all points — one API call instead of N
     lat_lon_pairs = [(p["lat"], p["lon"]) for p in forecast_points]
     try:
-        forecasts_data = fetch_forecast_batch(lat_lon_pairs, days_ahead=16)
+        forecasts_data = fetch_forecast_batch(lat_lon_pairs)
     except WeatherLimitError:
         raise
     except Exception as e:
