@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Callable, List, Optional, Set
 
-from route_result import VERDICT_LABELS, RouteMapData, bad_stretches, nearest_point_index, stretch_trend
+from route_result import RouteMapData, bad_stretches, nearest_point_index, stretch_trend
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,6 @@ def build_payload(route_name: str, card_data) -> dict:
             "date": day.date,
             "label": day.label,
             "level": day.level,
-            "verdict": VERDICT_LABELS.get(day.level, ""),
             "rain_mm": round(day.rain_mm, 1),
             "statuses": day.statuses,
             "moisture": day.moisture,
@@ -183,20 +182,15 @@ def delete(aid: str) -> None:
             pass
 
 
-def list_recent(limit: int = 30) -> List[dict]:
-    """Brief summary of recent analyses for the list in the Mini App."""
-    out = []
-    for path in _files_newest_first()[:limit]:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                p = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        out.append({
-            "id": p["id"],
-            "route_name": p["route_name"],
-            "created_at": p["created_at"],
-            "length_km": p["length_km"],
-            "days": [{"label": d["label"], "level": d["level"]} for d in p["days"]],
-        })
-    return out
+GROUND_RU = (("dry", "сухо"), ("wet", "влажно"), ("mud", "грязь"), ("swamp", "месиво"))
+
+
+def ground_summary(payload: dict) -> str:
+    """Today's ground in words, e.g. "сухо 70% · грязь 30%" ("" for an all-asphalt route)."""
+    if payload.get("rain_now"):
+        return "идёт дождь"
+    st = [x for x in payload["days"][0]["statuses"] if x in dict(GROUND_RU)]
+    if not st:
+        return ""
+    parts = [(w, round(100 * st.count(k) / len(st))) for k, w in GROUND_RU]
+    return " · ".join(f"{w} {v}%" for w, v in parts if v)

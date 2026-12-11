@@ -11,7 +11,6 @@ import asyncio
 import logging
 import os
 import secrets
-import shutil
 import tempfile
 import threading
 import time
@@ -23,7 +22,6 @@ import komoot as komoot_api
 import pipeline
 import push
 import route_library
-from route_result import VERDICT_EMOJI, VERDICT_LABELS
 from trail_moisture_v4 import WeatherLimitError
 
 logger = logging.getLogger("checkroute.jobs")
@@ -69,11 +67,6 @@ def get(job_id: str) -> Optional[dict]:
     with _lock:
         j = _jobs.get(job_id)
         return dict(j) if j else None
-
-
-def active(user: str) -> list:
-    with _lock:
-        return [dict(j) for j in _jobs.values() if j["user"] == user and j["status"] in ("queued", "running")]
 
 
 def public(job: dict) -> dict:
@@ -126,10 +119,8 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             route_id = item["id"]
             _update(job, archived=bool(item.get("archived")))
         _update(job, aid=aid, route_id=route_id, stage="Готово")
-        day = card.map_data.days[0] if card.map_data.days else None
-        verdict = VERDICT_LABELS.get(day.level, "") if day else ""
-        _finish(job, f"{VERDICT_EMOJI.get(day.level, '') if day else ''} {name}",
-                f"Сегодня: {verdict.lower()}" if verdict else "Анализ готов", ok=True)
+        today = analysis_store.ground_summary(payload)
+        _finish(job, name, f"Сегодня: {today}" if today else "Анализ готов", ok=True)
     except Exception as e:
         logger.exception("analysis job %s", job["id"])
         _update(job, error=_user_error(e))
@@ -221,13 +212,4 @@ def temp_gpx_path() -> str:
     os.makedirs(TMP_DIR, exist_ok=True)
     fd, path = tempfile.mkstemp(suffix=".gpx", dir=TMP_DIR)
     os.close(fd)
-    return path
-
-
-def stash_upload(src_fileobj) -> str:
-    """Save an uploaded file to a temporary GPX (the job deletes it itself)."""
-    os.makedirs(TMP_DIR, exist_ok=True)
-    fd, path = tempfile.mkstemp(suffix=".gpx", dir=TMP_DIR)
-    with os.fdopen(fd, "wb") as out:
-        shutil.copyfileobj(src_fileobj, out)
     return path

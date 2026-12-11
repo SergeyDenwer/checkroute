@@ -6,22 +6,21 @@ weather, OSM surface / tracktype and forest cover, SoilGrids clay, terrain from
 SRTM 30 m via OpenTopoData — aspect, slope, hollows and ridges — frost,
 cross-check against Open-Meteo's own soil-moisture model).
 
-Clients: the iPhone app (repo `checkroute-ios`) and a Telegram Mini App
-(`webapp/`, served by this same server). The Telegram bot is retired; its
-snapshot is kept separately.
+Client: the iPhone app (repo `checkroute-ios`). The Telegram bot and its Mini App are
+retired; the bot's snapshot is kept separately.
 
 ## Modules
 
 | file | purpose |
 |---|---|
-| `api.py` | FastAPI: login, analysis, jobs, saved routes, Mini App hosting |
+| `api.py` | FastAPI: login, analysis, jobs, saved routes |
 | `pipeline.py` | route analysis: `analyze_gpx(path, progress, name)` |
 | `trail_moisture_v4.py` | moisture model, weather, OSM, frost |
 | `jobs.py` | background jobs (thread + own event loop), push on completion |
 | `komoot.py` | Komoot tour link → GPX |
 | `push.py` | push via Expo Push Service, `data/devices.json` |
 | `sessions.py` | sessions after Google sign-in, `data/sessions.json` |
-| `route_result.py` | result structures, verdict from mud share, muddy stretches |
+| `route_result.py` | result structures, day level from mud share, muddy stretches |
 | `soilgrids.py` | clay fraction from SoilGrids (GeoTIFF) |
 | `route_library.py` | saved routes ("Мои маршруты"), `data/library.json` + GPX |
 | `ride_weather.py` | weather along the ride at arrival time |
@@ -40,8 +39,7 @@ the rest of the jobs wait for it.
 
 ## API
 
-Every `/api/*` endpoint except login and health requires either
-`Authorization: Bearer <token>` (app) or `X-Telegram-Init-Data` (Mini App).
+Every `/api/*` endpoint except login and health requires `Authorization: Bearer <token>`.
 
 | method | path | what |
 |---|---|---|
@@ -50,11 +48,10 @@ Every `/api/*` endpoint except login and health requires either
 | GET | `/api/me` | current user |
 | POST/DELETE | `/api/devices` `{token}` | device Expo push token |
 | POST | `/api/analyze/komoot` `{url, save=true, name?}` | → job |
-| POST | `/api/analyze/gpx` multipart `file, name?, save?` | → job |
-| GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
+| GET | `/api/jobs/{id}` | job status: `status, stage, progress, aid, route_id, error` |
 | GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
 | GET | `/api/analyses/{aid}/ride?date&start?&speed?&rid?` | weather at each point at arrival time (start + km / speed): temperature, precipitation weighted by its probability (+ probability: `pop_max` and `pop_typ` over half the distance, cloud cover), wind vs direction of travel, road state on paved points (dry / damp / wet / water / rain / melt / ice / snow); defaults from the saved route, then Komoot's planned speed |
-| GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`, `kind` (gravel / paved), `ground_share`, `road_days` for active paved routes (share of the ride on wet asphalt or in the rain per day, at the route's start / speed); `active`, `active_by_kind`, `max_active` |
+| GET | `/api/library` | saved routes with per-day levels, `fresh`, `archived`, `kind` (gravel / paved), `ground_share`, `road_days` for active paved routes (share of the ride on wet asphalt or in the rain per day, at the route's start / speed); `active`, `active_by_kind`, `max_active` |
 | POST | `/api/library` `{aid, name?}` | save an analysed GPX |
 | PATCH | `/api/library/{id}` `{name?, archived?, ride_start?, ride_speed?}` | rename / archive (409 when the active list is full) / ride settings |
 | DELETE | `/api/library/{id}` | delete |

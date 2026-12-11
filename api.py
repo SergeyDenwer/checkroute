@@ -1,38 +1,29 @@
 """
-HTTP API of the CheckRoute backend (iPhone app + Telegram Mini App).
+HTTP API of the CheckRoute backend for the iPhone app.
 
     uvicorn api:app --host 127.0.0.1 --port 8787
 
-Login:
-  • app — Google: POST /api/auth/google {id_token} → {token};
-    then the header Authorization: Bearer <token>
-  • Mini App — header X-Telegram-Init-Data (signature verified with the bot token)
+Login — Google: POST /api/auth/google {id_token} → {token}; then the header
+Authorization: Bearer <token>.
 
 Environment variables:
   GOOGLE_CLIENT_IDS   — comma-separated OAuth client ids (iOS etc.) — accepted aud values
   ALLOWED_EMAILS      — comma-separated; Google login is allowed only for these
-  TELEGRAM_BOT_TOKEN  — for verifying Mini App initData (optional)
-  ALLOWED_USER_IDS    — comma-separated Telegram ids; if set, only these are let in
   API_DEV_NO_AUTH=1   — disable auth checks (local debugging only)
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 import os
 import re
 import threading
 import time
-from urllib.parse import parse_qsl
 
 from datetime import datetime
 
 import requests
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import analysis_store
@@ -48,67 +39,24 @@ logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("checkroute.api")
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
 DEV_NO_AUTH = os.getenv("API_DEV_NO_AUTH") == "1"
 GOOGLE_CLIENT_IDS = {x for x in os.getenv("GOOGLE_CLIENT_IDS", "").replace(" ", "").split(",") if x}
 ALLOWED_EMAILS = {x.lower() for x in os.getenv("ALLOWED_EMAILS", "").replace(" ", "").split(",") if x}
-MAX_GPX_BYTES = 20 * 1024 * 1024
-INIT_DATA_MAX_AGE_S = 7 * 24 * 3600
-WEBAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
 
 
-def verify_init_data(init_data: str, bot_token: str, now: float | None = None) -> dict | None:
-    """Verify the Telegram WebApp initData signature. Returns user or None.
-    https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app"""
-    if not init_data or not bot_token:
-        return None
-    fields = dict(parse_qsl(init_data, keep_blank_values=True))
-    received = fields.pop("hash", None)
-    if not received:
-        return None
-    check_string = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
-    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-    expected = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, received):
-        return None
-    try:
-        if (now or time.time()) - int(fields.get("auth_date", "0")) > INIT_DATA_MAX_AGE_S:
-            return None
-        return json.loads(fields.get("user", "{}"))
-    except ValueError:
-        return None
-
-
-def require_user(authorization: str = Header(default=""),
-                 x_telegram_init_data: str = Header(default="")) -> dict:
+def require_user(authorization: str = Header(default="")) -> dict:
     """The request's user: {"key": stable key, …}. key is used for jobs and pushes."""
     if DEV_NO_AUTH:
         return {"key": "dev", "name": "dev"}
-    if authorization.startswith("Bearer "):
-        sess = sessions.check(authorization[7:].strip())
-        if sess is None:
-            raise HTTPException(status_code=401, detail="Сессия истекла, войди заново")
-        return {"key": sess["email"], "email": sess["email"], "name": sess.get("name", "")}
-    user = verify_init_data(x_telegram_init_data, BOT_TOKEN)
-    if user is None:
+    if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Нужно войти")
-    uid = user.get("id")
-    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
-        logger.warning("Access denied: user id=%s (@%s)", uid, user.get("username", ""))
-        raise HTTPException(status_code=403, detail="Нет доступа")
-    if not ALLOWED_USER_IDS:
-        logger.warning("Unrestricted access: user id=%s (@%s) — set ALLOWED_USER_IDS",
-                       uid, user.get("username", ""))
-    return {"key": f"tg:{uid}", "name": user.get("first_name", "")}
+    sess = sessions.check(authorization[7:].strip())
+    if sess is None:
+        raise HTTPException(status_code=401, detail="Сессия истекла, войди заново")
+    return {"key": sess["email"], "email": sess["email"], "name": sess.get("name", "")}
 
 
 app = FastAPI(title="CheckRoute API", docs_url=None, redoc_url=None, openapi_url=None)
-
-
-@app.get("/api/analyses")
-def recent_analyses(user: dict = Depends(require_user)):
-    return {"items": analysis_store.list_recent()}
 
 
 @app.get("/api/analyses/{aid}")
@@ -319,24 +267,6 @@ def analyze_komoot(body: KomootImport, user: dict = Depends(require_user)):
     return jobs.public(job)
 
 
-@app.post("/api/analyze/gpx")
-def analyze_gpx(file: UploadFile = File(...), name: str = Form(""), save: bool = Form(False),
-                user: dict = Depends(require_user)):
-    """GPX file → background analysis job."""
-    path = jobs.stash_upload(file.file)
-    if os.path.getsize(path) > MAX_GPX_BYTES:
-        os.unlink(path)
-        raise HTTPException(status_code=413, detail="Файл больше 20 МБ")
-    title = (name or os.path.splitext(file.filename or "")[0] or "Маршрут").strip()[:120]
-    job = jobs.submit_analysis(user["key"], path, title, save=save)
-    return jobs.public(job)
-
-
-@app.get("/api/jobs")
-def jobs_active(user: dict = Depends(require_user)):
-    return {"items": [jobs.public(j) for j in jobs.active(user["key"])]}
-
-
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str, user: dict = Depends(require_user)):
     job = jobs.get(job_id)
@@ -466,6 +396,3 @@ def library_refresh(body: Refresh, user: dict = Depends(require_user)):
 def health():
     return {"ok": True}
 
-
-# Mini App is a static page; mounted last so that /api/* take precedence
-app.mount("/", StaticFiles(directory=WEBAPP_DIR, html=True), name="webapp")

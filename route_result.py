@@ -23,11 +23,6 @@ class RouteCardData:
     map_data:   Optional[object] = None  # RouteMapData: track and per-day state
 
 
-# Day verdict, 0 (rain) … 4 (go): labels in the payload (the Mini App shows them) and push emoji
-VERDICT_LABELS = {0: "ДОЖДЬ", 1: "НЕЛЬЗЯ", 2: "СКОРЕЕ НЕЛЬЗЯ", 3: "СКОРЕЕ МОЖНО", 4: "МОЖНО"}
-VERDICT_EMOJI = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
-
-
 def mud_share(mud_pct: float, swamp_pct: float) -> int:
     """
     Share of mud and slop in the unpaved distance, 0–100 %.
