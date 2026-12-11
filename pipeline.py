@@ -389,14 +389,16 @@ def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
 
 
 def is_fresh(route: dict, max_min: int = REUSE_MIN) -> bool:
-    """Whether the route's analysis is younger than max_min minutes and starts from today."""
+    """Whether the route's analysis is younger than max_min minutes, starts from today and
+    has the current payload version."""
     if not route.get("last_aid") or not route.get("analyzed_at"):
         return False
     age = datetime.now() - datetime.fromisoformat(route["analyzed_at"])
     if age.total_seconds() > max_min * 60:
         return False
     p = analysis_store.load(route["last_aid"])
-    return bool(p) and p["days"][0]["date"] == datetime.now().date().isoformat()
+    return (bool(p) and p["days"][0]["date"] == datetime.now().date().isoformat()
+            and p.get("version", 1) >= analysis_store.PAYLOAD_VERSION)
 
 
 async def analyze_library_route(route: dict, progress=None) -> str:

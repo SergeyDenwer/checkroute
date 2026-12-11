@@ -8,6 +8,7 @@ frost → point status today and forecast for the days ahead.
 """
 
 import logging
+import threading
 import re
 import time
 import requests
@@ -841,7 +842,8 @@ def _read_json(path: str):
 def _write_json(path: str, value) -> None:
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        # thread id too: concurrent requests in one process may write the same cell
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(value, f)
         os.replace(tmp, path)

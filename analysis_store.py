@@ -17,6 +17,9 @@ from route_result import RouteMapData, bad_stretches, nearest_point_index, stret
 
 logger = logging.getLogger(__name__)
 
+# Bumped when an analysis gains data a refresh should add to older ones
+# (2: OSM road type and DEM aspect / slope / TPI per point, for the road wetness)
+PAYLOAD_VERSION = 2
 STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "analyses")
 MAX_STORED = int(os.getenv("MAX_STORED_ANALYSES", "200"))
 TRACK_MIN_STEP_KM = 0.015   # track thinning: points no closer than ~15 m
@@ -87,6 +90,7 @@ def build_payload(route_name: str, card_data) -> dict:
 
     return {
         "route_name": route_name,
+        "version": PAYLOAD_VERSION,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "second_opinion": md.second_opinion,
         "rain_now": md.rain_now,
