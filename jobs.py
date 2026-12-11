@@ -22,7 +22,7 @@ import komoot as komoot_api
 import pipeline
 import push
 import route_library
-from trail_moisture_v4 import WeatherLimitError
+from net import WeatherLimitError
 
 logger = logging.getLogger("checkroute.jobs")
 

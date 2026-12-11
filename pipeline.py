@@ -18,31 +18,14 @@ from route_result import (
 import analysis_store
 import route_library
 
-# Import the logic from v4
-from trail_moisture_v4 import (
-    parse_gpx,
-    sample_points_by_distance,
-    fetch_surface_and_forest_batch,
-    fetch_weather_data_batch,
-    fetch_terrain_batch,
-    fetch_clay_batch,
-    soil_second_opinion,
-    fetch_soil_reference_for,
-    our_relative,
-    om_relative,
-    compute_slopes_for_sampled,
-    apply_surface_modifiers,
-    simulate_moisture,
-    aggregate_status,
-    adaptive_sample_km,
-    forecast_trail_drying,
-    check_current_rain_batch,
-    haversine_distance,
-    SOIL_PARAMS,
-    PAVED_SURFACES,
-    HISTORY_DAYS,
-    WeatherLimitError,
-)
+from geo import adaptive_sample_km, compute_slopes_for_sampled, haversine_distance, parse_gpx, sample_points_by_distance
+from moisture import SOIL_PARAMS, aggregate_status, apply_surface_modifiers, forecast_trail_drying, simulate_moisture
+from net import WeatherLimitError
+from osm import PAVED_SURFACES, fetch_surface_and_forest_batch
+from second_opinion import fetch_soil_reference_for, om_relative, our_relative, soil_second_opinion
+from soilgrids import fetch_clay_batch
+from terrain import fetch_terrain_batch
+from weather import HISTORY_DAYS, check_current_rain_batch, fetch_weather_data_batch
 
 
 logger = logging.getLogger("checkroute.pipeline")
@@ -168,7 +151,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
         except Exception as e:
             logger.warning("Rain check error: %s", e)
 
-    # Point data for tooltips in the Mini App
+    # Point data for the point card in the app
     point_info = [{"surface": surfaces[i] if i < len(surfaces) else "error",
                    "forest": bool(forest_flags[i]) if i < len(forest_flags) else False,
                    "slope": round(slope_degs[i], 1) if i < len(slope_degs) else 0.0}
@@ -339,7 +322,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
 
 
 def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
-    """"Our model / Open-Meteo" layers for the Mini App: for each unpaved point and day,
+    """"Our model / Open-Meteo" layers for the app: for each unpaved point and day,
     how much wetter than usual (45-day percentile) according to each model."""
     for day in map_days:
         n = len(day.statuses)

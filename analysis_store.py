@@ -1,7 +1,7 @@
 """
 On-disk store of route analysis results (cache/analyses/<id>.json).
 
-Written by background jobs (jobs.py), read by the API — the app and the Mini App. The JSON
+Written by background jobs (jobs.py), read by the API for the app. The JSON
 is self-contained: track, points and per-day state, no model re-run needed.
 """
 from __future__ import annotations

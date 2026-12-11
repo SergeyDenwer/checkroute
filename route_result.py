@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from trail_moisture_v4 import STATUS_THRESHOLDS
+from moisture import STATUS_THRESHOLDS
 
 BAD_STATUSES = {"mud", "swamp"}
 

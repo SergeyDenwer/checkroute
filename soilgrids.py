@@ -15,6 +15,8 @@ from typing import List, Optional, Tuple
 
 import requests
 
+from net import static_cache_get, static_cache_put
+
 logger = logging.getLogger(__name__)
 
 WCS_URL = "https://maps.isric.org/mapserv"
@@ -88,7 +90,7 @@ def _read_tiff_int16(b: bytes) -> Tuple[int, int, List[int], Tuple[float, float,
     return w, h, pix, (tie[3], tie[4], scale[0], scale[1])
 
 
-def fetch_clay_batch(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[float]]:
+def _fetch_clay_net(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[float]]:
     """Clay fraction, %, for each point (None — no data: urban, water, failure)."""
     if not lat_lon_pairs:
         return []
@@ -134,3 +136,19 @@ def fetch_clay_batch(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[fl
             v = sum(near) / len(near) if near else None
         out.append(round(v, 1) if v is not None else None)
     return out
+
+
+def fetch_clay_batch(lat_lon_pairs: list) -> list:
+    """Clay fraction, % (SoilGrids), with a permanent disk cache: soil does not change.
+    On failure — a list of None (the model falls back to default loam)."""
+    cached = static_cache_get("clay", lat_lon_pairs, allow_stale=True)
+    if cached is not None:
+        return cached
+    try:
+        clay = _fetch_clay_net(lat_lon_pairs)
+    except Exception as e:
+        logger.warning("fetch_clay_batch: SoilGrids unavailable: %s", e)
+        return [None] * len(lat_lon_pairs)
+    if any(c is not None for c in clay):
+        static_cache_put("clay", lat_lon_pairs, clay)
+    return clay

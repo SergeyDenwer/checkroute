@@ -15,7 +15,13 @@ retired; the bot's snapshot is kept separately.
 |---|---|
 | `api.py` | FastAPI: login, analysis, jobs, saved routes |
 | `pipeline.py` | route analysis: `analyze_gpx(path, progress, name)` |
-| `trail_moisture_v4.py` | moisture model, weather, OSM, frost |
+| `moisture.py` | soil moisture model: daily simulation per unpaved point, frost, surface / forest / slope / clay / relief modifiers, statuses, day forecast |
+| `weather.py` | Open-Meteo per ~1 km cell: recent days + hourly forecast (1 h cache, memoised), history for the spin-up, rain now |
+| `osm.py` | Overpass: surface, road type and forest at each checkpoint |
+| `terrain.py` | SRTM 30 m via OpenTopoData: aspect, slope, hollows / ridges |
+| `geo.py` | GPX parsing, distances, checkpoints, slopes |
+| `second_opinion.py` | Open-Meteo's soil-moisture model vs ours, on a common percentile scale |
+| `net.py` | HTTP retries, Open-Meteo limit error, on-disk JSON caches |
 | `jobs.py` | background jobs (thread + own event loop), push on completion |
 | `komoot.py` | Komoot tour link → GPX |
 | `push.py` | push via Expo Push Service, `data/devices.json` |

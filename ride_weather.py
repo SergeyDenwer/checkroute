@@ -7,14 +7,17 @@ of travel: head (positive — headwind, negative — tailwind) and side (positiv
 right, negative — from the left).
 
 Weather comes from the per-cell cache shared with the moisture model
-(trail_moisture_v4._recent_for_cells), so a repeated call costs no Open-Meteo requests.
+(weather.recent_for_cells), so a repeated call costs no Open-Meteo requests.
 """
 
+import logging
 import math
 from datetime import datetime, timedelta
 
 import road_wetness as RW
-import trail_moisture_v4 as T
+import weather as W
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SPEED_KMH = 18.0
 DEFAULT_START = "09:00"
@@ -112,8 +115,8 @@ def _weighted_median(pairs):
 def _weather(payload: dict):
     """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses,
     road wetness cache shared across dates)."""
-    cells, index = T._group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
-    return index, T._recent_for_cells(cells), {}
+    cells, index = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
+    return index, W.recent_for_cells(cells), {}
 
 
 def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weather=None) -> dict:
@@ -156,7 +159,7 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
     try:
         road = RW.road_along(points, index, recent, arrivals, road_cache)
     except Exception:
-        T.logger.exception("road wetness failed")
+        logger.exception("road wetness failed")
         road = [None] * len(points)
     for row, rd in zip(out, road):
         if rd is not None and not row.get("beyond"):

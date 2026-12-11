@@ -25,7 +25,7 @@ The coefficients marked TUNE are guesses to check against what riders actually s
 import math
 from datetime import datetime, timedelta
 
-from trail_moisture_v4 import PAVED_SURFACES
+from osm import PAVED_SURFACES
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
