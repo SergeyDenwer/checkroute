@@ -565,7 +565,8 @@ def forecast_trail_drying(results):
     # Batch forecast request for all points — one API call instead of N
     lat_lon_pairs = [(p["lat"], p["lon"]) for p in forecast_points]
     try:
-        forecasts_data = fetch_forecast_batch(lat_lon_pairs)
+        forecasts_data = fetch_forecast_batch(lat_lon_pairs,
+                                              elevations=[p.get("elevation") for p in forecast_points])
     except WeatherLimitError:
         raise
     except Exception as e:

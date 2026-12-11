@@ -111,6 +111,10 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     point_status = ["nodata"] * len(sampled)
 
     lat_lon_pairs = [(lat, lon) for lat, lon, elev, dist_km in sampled]
+    # geo.parse_gpx gives 0 for a missing elevation: a track without any is "unknown"
+    # (the weather stays at the cell centre's elevation) rather than at sea level
+    has_ele = any(elev for _, _, elev, _ in sampled)
+    elevations = [elev if has_ele else None for _, _, elev, _ in sampled]
 
     # Phase 1a: surfaces + forest canopy — one Overpass request instead of two
     await progress("Покрытие и лес по OSM", 0.15)
@@ -135,7 +139,8 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
         await progress(f"Погода для {len(unpaved_pairs)} грунтовых точек", 0.5)
         try:
             weather_batch = await asyncio.to_thread(
-                fetch_weather_data_batch, unpaved_pairs, HISTORY_DAYS
+                fetch_weather_data_batch, unpaved_pairs, HISTORY_DAYS,
+                [elevations[i] for i in unpaved_indices]
             )
             for list_pos, orig_idx in enumerate(unpaved_indices):
                 weather_by_index[orig_idx] = weather_batch[list_pos]
@@ -154,6 +159,8 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
 
     # Point data for the point card in the app
     point_info = [{"surface": surfaces[i] if i < len(surfaces) else "error",
+                   # GPX elevation: the weather temperatures are moved to it
+                   "ele": round(elevations[i]) if elevations[i] is not None else None,
                    "forest": bool(forest_flags[i]) if i < len(forest_flags) else False,
                    "slope": round(slope_degs[i], 1) if i < len(slope_degs) else 0.0}
                   for i in range(len(sampled))]
@@ -211,7 +218,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
                 status_key,
             )
             results.append({
-                "lat": lat, "lon": lon, "elevation": elev,
+                "lat": lat, "lon": lon, "elevation": elev if has_ele else None,
                 "distance_km": dist_km,
                 "idx":         idx,
                 "moisture":    state["moisture"],
@@ -371,5 +378,5 @@ def save_analysis(name: str, card) -> tuple:
     reads use these files whatever their age."""
     payload = analysis_store.build_payload(name, card)
     cells, _ = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
-    W.recent_for_cells(cells)
+    W.recent_for_cells(cells)       # cell centres: the elevations need no extra requests
     return payload, analysis_store.save(payload)

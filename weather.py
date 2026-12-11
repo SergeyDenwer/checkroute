@@ -1,5 +1,5 @@
-"""Open-Meteo weather per ~1 km cell: recent days + hourly forecast (cached for an hour),
-daily history for the model spin-up, rain right now."""
+"""Open-Meteo weather per ~3 km cell: recent days + hourly forecast, daily history for the
+model spin-up, rain right now. Temperatures are moved to the elevation of each point."""
 
 import logging
 import os
@@ -18,23 +18,46 @@ logger = logging.getLogger(__name__)
 HISTORY_DAYS = 45
 
 
-# Track points are ~300 m apart, while Open-Meteo models compute precipitation on
-# 7–11 km cells. Temperature is adjusted for the elevation of each coordinate, so we group
-# no coarser than ~1 km (0.01°): precipitation is not lost, terrain effects on temperature are kept,
-# and there are ~3x fewer requests (and less Open-Meteo quota used).
-WEATHER_CELL_DEG = 0.01
+# Track points are ~300 m apart, while the Open-Meteo models behind Georgia run on 7–11 km
+# grids. Open-Meteo only moves the temperature of the model cell to the elevation of the
+# requested coordinate (a fixed lapse rate, see LAPSE_*). Until 2026-12-11 we fetched every
+# 0.01° (~1 km) cell to get that per-point temperature, and paid quota mostly for it (~870
+# cells for 11 routes). Now: one request per 0.03° (~3 km) cell centre, and the lapse rate
+# applied here to each point's own elevation — the same correction, done by us.
+# Regression at the switch (11 routes, the same cached weather): mud levels changed on 2
+# of 28 days (by one level), road squares on 0 of 49, ride temperature |Δ| 0.2 °C mean,
+# 0.9 °C at the 95th percentile. The rest is not elevation: within 3 km the point and the
+# centre can fall into different cells of the weather model (a difference that varies
+# hour to hour, up to ~4 °C). To return to the old scheme: WEATHER_CELL_DEG = 0.01
+# (elevations are then still applied, just with ~1 km fetch cells).
+WEATHER_CELL_DEG = 0.03
+
+# Lapse rates Open-Meteo itself applies (measured on 1 119 pairs of neighbouring 0.01°
+# cells of its responses, 2026-12-11: the difference is constant in time and proportional
+# to the elevation difference): per metre up.
+LAPSE_T = -0.0065          # temperature_2m and the daily temperatures
+LAPSE_TD = -0.0063         # dew_point_2m
+LAPSE_FEELS = -0.0073      # apparent_temperature
+# points are grouped into elevation bands inside a cell (0.16 °C per band)
+ELEV_BAND_M = 25
 
 
-def group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
+def group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG, elevations=None):
     """Return (a representative of each cell, the cell index for each point).
-    The representative is the first track point in the cell, not the cell centre: this way
-    the elevation (and the temperature correction) is taken on the track itself."""
+    The representative is the cell centre (shared by all routes crossing the cell). With
+    elevations (metres per point, None — unknown), points of a cell are further split into
+    ELEV_BAND_M bands, and the representative is (lat, lon, band elevation): its weather
+    from recent_for_cells is moved to that elevation."""
     cells, cell_of, index = [], {}, []
-    for lat, lon in lat_lon_pairs:
-        key = (round(lat / cell_deg), round(lon / cell_deg))
+    for n, (lat, lon) in enumerate(lat_lon_pairs):
+        ci, cj = round(lat / cell_deg), round(lon / cell_deg)
+        ele = elevations[n] if elevations is not None else None
+        band = round(ele / ELEV_BAND_M) if ele is not None else None
+        key = (ci, cj, band)
         if key not in cell_of:
             cell_of[key] = len(cells)
-            cells.append((lat, lon))
+            centre = (round(ci * cell_deg, 4), round(cj * cell_deg, 4))
+            cells.append(centre if band is None else (*centre, band * ELEV_BAND_M))
         index.append(cell_of[key])
     return cells, index
 
@@ -88,12 +111,86 @@ DAILY_VARS = [
 
 # Hourly: precipitation for the "raining now" check and the weather along the ride
 # (temperature, precipitation, wind) at the time each point is reached — see ride_weather.py.
+#
+# Open-Meteo counts a location with more than 10 variables (or more than 2 weeks) as several
+# calls. Until 2026-12-11 the recent request had 24 variables (17 hourly + DAILY_VARS); it
+# now fetches FETCH_HOURLY_VARS only and derives the rest (_derive), so the files keep the
+# full shape for the readers:
+#   rain              = precipitation − snowfall·10/7 (water equivalent), showers = 0
+#   direct_radiation  = shortwave_radiation − diffuse_radiation
+#   surface_pressure  — not fetched: road_wetness computes it from the elevation
+#   daily (DAILY_VARS) — from the hourly values of each local day: temperature mean/max/min,
+#                       rain_sum, snowfall_sum, wind mean; et0 = sum of hourly et0
+# To return to the full request: fetch HOURLY_VARS + "daily": DAILY_VARS in
+# recent_for_cells and skip _derive (and bump the file version).
 HOURLY_VARS = ["rain", "showers", "snowfall", "precipitation", "temperature_2m",
                "apparent_temperature", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
                "cloud_cover", "precipitation_probability",
                # road wetness (road_wetness.py): drying, dew, snow on the roadside
                "dew_point_2m", "shortwave_radiation", "direct_radiation", "diffuse_radiation",
                "snow_depth", "surface_pressure"]
+
+FETCH_HOURLY_VARS = ["precipitation", "snowfall", "temperature_2m", "apparent_temperature",
+                     "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "cloud_cover",
+                     "precipitation_probability", "dew_point_2m", "shortwave_radiation",
+                     "diffuse_radiation", "snow_depth", "et0_fao_evapotranspiration"]
+
+
+def _derive(d: dict) -> dict:
+    """A reduced recent response (FETCH_HOURLY_VARS) → the full shape (HOURLY_VARS + daily
+    DAILY_VARS per local day). Mutates and returns d."""
+    H = d.get("hourly") or {}
+    times = H.get("time") or []
+    n = len(times)
+    col = lambda k: H.get(k) or [None] * n
+    pr, sn, sw, df = col("precipitation"), col("snowfall"), col("shortwave_radiation"), col("diffuse_radiation")
+    H["rain"] = [None if p is None else round(max(0.0, p - (s or 0) * 10 / 7), 2) for p, s in zip(pr, sn)]
+    H["showers"] = [None if p is None else 0.0 for p in pr]
+    H["direct_radiation"] = [None if a is None or b is None else max(0.0, a - b) for a, b in zip(sw, df)]
+    et0 = H.pop("et0_fao_evapotranspiration", None) or [None] * n
+    days = OrderedDict()
+    for i, t in enumerate(times):
+        days.setdefault(t[:10], []).append(i)
+    daily = {"time": list(days), **{v: [] for v in DAILY_VARS}}
+    for idx in days.values():
+        vals = lambda arr: [arr[i] for i in idx if arr[i] is not None]
+        T, W_ = vals(col("temperature_2m")), vals(col("wind_speed_10m"))
+        daily["temperature_2m_mean"].append(round(sum(T) / len(T), 1) if T else None)
+        daily["temperature_2m_max"].append(max(T) if T else None)
+        daily["temperature_2m_min"].append(min(T) if T else None)
+        daily["rain_sum"].append(round(sum(vals(H["rain"])), 2))
+        daily["snowfall_sum"].append(round(sum(vals(sn)), 2))
+        daily["et0_fao_evapotranspiration"].append(round(sum(vals(et0)), 2) if vals(et0) else None)
+        daily["wind_speed_10m_mean"].append(round(sum(W_) / len(W_), 2) if W_ else None)
+    d["daily"] = daily
+    return d
+
+
+def _shift(arr, delta):
+    return [None if v is None else round(v + delta, 2) for v in arr] if arr else arr
+
+
+def at_elevation(d: dict, ele) -> dict:
+    """A cell response moved to elevation ele (metres; the response's own elevation is the
+    cell centre's): temperatures, dew point and apparent temperature by the LAPSE_* rates.
+    A shallow copy: the other arrays are shared with the cached response."""
+    base = d.get("elevation")
+    if ele is None or base is None or abs(ele - base) < 1:
+        return d
+    dz = ele - base
+    out = {**d, "elevation": ele, "cell_elevation": base}
+    if "hourly" in d:
+        H = dict(d["hourly"])
+        H["temperature_2m"] = _shift(H.get("temperature_2m"), LAPSE_T * dz)
+        H["dew_point_2m"] = _shift(H.get("dew_point_2m"), LAPSE_TD * dz)
+        H["apparent_temperature"] = _shift(H.get("apparent_temperature"), LAPSE_FEELS * dz)
+        out["hourly"] = H
+    if "daily" in d:
+        D = dict(d["daily"])
+        for v in ("temperature_2m_mean", "temperature_2m_max", "temperature_2m_min"):
+            D[v] = _shift(D.get(v), LAPSE_T * dz)
+        out["daily"] = D
+    return out
 
 
 MAX_LOCATIONS_PER_REQUEST = 50
@@ -161,10 +258,23 @@ def _recent_read(path: str, max_age_s):
 def recent_for_cells(cells: list, max_age_s=RECENT_TTL_S) -> list:
     """Recent days + forecast + next hours per cell. Files younger than max_age_s are reused
     (max_age_s None — any cached file; only cells never fetched go to Open-Meteo). When
-    Open-Meteo fails, falls back to an older cached file (up to RECENT_STALE_S)."""
+    Open-Meteo fails, falls back to an older cached file (up to RECENT_STALE_S).
+    A cell (lat, lon, elevation) from group_by_cell gets its centre's weather moved to that
+    elevation; cells sharing a centre cost one request."""
+    centres, slot = [], {}
+    for c in cells:
+        slot.setdefault((c[0], c[1]), len(centres))
+        if len(centres) < len(slot):
+            centres.append((c[0], c[1]))
+    base = _recent_for_centres(centres, max_age_s)
+    return [at_elevation(base[slot[(c[0], c[1])]], c[2] if len(c) > 2 else None) for c in cells]
+
+
+def _recent_for_centres(cells: list, max_age_s) -> list:
     # version in the name: v2 wind in m/s, v3 full hourly forecast, v4 apparent temperature,
-    # v5 cloud cover and precipitation probability, v6 radiation / dew point / snow depth
-    paths = [os.path.join(WEATHER_DIR, f"recent6_{_cell_key(lat, lon)}.json") for lat, lon in cells]
+    # v5 cloud cover and precipitation probability, v6 radiation / dew point / snow depth,
+    # v7 reduced request + derived variables, 0.03° cell centres
+    paths = [os.path.join(WEATHER_DIR, f"recent7_{_cell_key(lat, lon)}.json") for lat, lon in cells]
     out = [_recent_read(p, max_age_s) for p in paths]
     missing = [i for i, d in enumerate(out) if d is None]
     if missing:
@@ -175,12 +285,12 @@ def recent_for_cells(cells: list, max_age_s=RECENT_TTL_S) -> list:
             missing = [i for i, d in enumerate(out) if d is None]
             if missing:
                 try:
-                    fresh = _om_batch("https://api.open-meteo.com/v1/forecast", [cells[i] for i in missing], {
-                        "daily": ",".join(DAILY_VARS),
-                        "hourly": ",".join(HOURLY_VARS),
-                        "past_days": RECENT_DAYS,
-                        "forecast_days": FORECAST_DAYS + 1,
-                    })
+                    fresh = [_derive(d) for d in _om_batch(
+                        "https://api.open-meteo.com/v1/forecast", [cells[i] for i in missing], {
+                            "hourly": ",".join(FETCH_HOURLY_VARS),
+                            "past_days": RECENT_DAYS,
+                            "forecast_days": FORECAST_DAYS + 1,
+                        })]
                 except Exception:
                     stale = [_recent_read(paths[i], RECENT_STALE_S) for i in missing]
                     if any(d is None for d in stale):
@@ -246,10 +356,11 @@ def _as_daily(rows: list) -> dict:
     return {"time": [d for d, _ in rows], **{v: [r.get(v) for _, r in rows] for v in DAILY_VARS}}
 
 
-def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = HISTORY_DAYS) -> list:
+def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = HISTORY_DAYS, elevations=None) -> list:
     """Daily weather for each point from today − days_back to today (inclusive), in the
-    Open-Meteo response shape ({"daily": {...}, "utc_offset_seconds"})."""
-    cells, index = group_by_cell(lat_lon_pairs)
+    Open-Meteo response shape ({"daily": {...}, "utc_offset_seconds"}), at the point's
+    elevation when given."""
+    cells, index = group_by_cell(lat_lon_pairs, elevations=elevations)
     recent = recent_for_cells(cells)
     spans = []                      # per cell: (first day, last history day)
     for r in recent:
@@ -257,7 +368,7 @@ def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = HISTORY_DAYS)
         spans.append(((today - timedelta(days_back)).isoformat(),
                       (today - timedelta(RECENT_DAYS + 1)).isoformat()))
     need = [(a, b) for a, b in spans if a <= b]
-    hist_list = iter(_history_for_cells([c for c, (a, b) in zip(cells, spans) if a <= b], need)) \
+    hist_list = iter(_history_for_cells([c[:2] for c, (a, b) in zip(cells, spans) if a <= b], need)) \
         if need else iter(())
     per_cell = []
     for r, (start, hist_end) in zip(recent, spans):
@@ -267,14 +378,24 @@ def fetch_weather_data_batch(lat_lon_pairs: list, days_back: int = HISTORY_DAYS)
         rows = sorted((d, v) for d, v in h.items() if start <= d <= hist_end)
         rows += [(d, {v: rd[v][k] for v in DAILY_VARS})
                  for k, d in enumerate(rd["time"]) if start <= d <= today]
-        per_cell.append({"daily": _as_daily(rows), "utc_offset_seconds": r.get("utc_offset_seconds", 0)})
+        daily = _as_daily(rows)
+        # the history is the cell centre's: move its days to the cell's elevation too
+        # (the recent days in r already are)
+        n_hist = sum(1 for d, _ in rows if d <= hist_end)
+        dz = r["elevation"] - r["cell_elevation"] if "cell_elevation" in r else 0
+        if n_hist and dz:
+            for v in ("temperature_2m_mean", "temperature_2m_max", "temperature_2m_min"):
+                daily[v] = [None if x is None else round(x + LAPSE_T * dz, 2) if k < n_hist else x
+                            for k, x in enumerate(daily[v])]
+        per_cell.append({"daily": daily, "utc_offset_seconds": r.get("utc_offset_seconds", 0)})
     return [per_cell[i] for i in index]
 
 
-def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = FORECAST_DAYS) -> list:
+def fetch_forecast_batch(lat_lon_pairs: list, days_ahead: int = FORECAST_DAYS, elevations=None) -> list:
     """Daily forecast for each point from today to today + days_ahead (today is included;
-    simulate_forecast skips the days already covered by the history)."""
-    cells, index = group_by_cell(lat_lon_pairs)
+    simulate_forecast skips the days already covered by the history), at the point's
+    elevation when given."""
+    cells, index = group_by_cell(lat_lon_pairs, elevations=elevations)
     per_cell = []
     for r in recent_for_cells(cells):
         today = cell_today(r)

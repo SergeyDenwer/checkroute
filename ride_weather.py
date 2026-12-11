@@ -119,7 +119,8 @@ def _weighted_median(pairs):
 def _weather(payload: dict):
     """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses,
     road wetness cache shared across dates)."""
-    cells, index = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
+    cells, index = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]],
+                                   elevations=[p.get("ele") for p in payload["points"]])
     return index, W.recent_for_cells(cells, max_age_s=None), {}
 
 
