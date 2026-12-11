@@ -16,7 +16,7 @@ from datetime import datetime
 
 import requests
 
-logger = logging.getLogger("checkroute.push")
+logger = logging.getLogger("rideable.push")
 
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))

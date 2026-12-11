@@ -25,7 +25,7 @@ import route_library
 import route_ride
 from net import WeatherLimitError
 
-logger = logging.getLogger("checkroute.jobs")
+logger = logging.getLogger("rideable.jobs")
 
 # jobs mostly wait: the heavy part is limited to one at a time in pipeline._analyze_gpx,
 # so a queued refresh doesn't starve a GPX import

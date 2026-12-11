@@ -1,5 +1,5 @@
 """
-HTTP API of the CheckRoute backend for the iPhone app.
+HTTP API of the Rideable backend for the iPhone app.
 
     uvicorn api:app --host 127.0.0.1 --port 8787
 
@@ -37,7 +37,7 @@ import sessions
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-logger = logging.getLogger("checkroute.api")
+logger = logging.getLogger("rideable.api")
 
 DEV_NO_AUTH = os.getenv("API_DEV_NO_AUTH") == "1"
 GOOGLE_CLIENT_IDS = {x for x in os.getenv("GOOGLE_CLIENT_IDS", "").replace(" ", "").split(",") if x}
@@ -56,7 +56,7 @@ def require_user(authorization: str = Header(default="")) -> dict:
     return {"key": sess["email"], "email": sess["email"], "name": sess.get("name", "")}
 
 
-app = FastAPI(title="CheckRoute API", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Rideable API", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/api/analyses/{aid}")

@@ -29,7 +29,7 @@ import weather as W
 from weather import HISTORY_DAYS, check_current_rain_batch, fetch_weather_data_batch
 
 
-logger = logging.getLogger("checkroute.pipeline")
+logger = logging.getLogger("rideable.pipeline")
 
 # "Refresh all" skips routes analysed less than this ago (a forced refresh of one route doesn't)
 REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "30"))

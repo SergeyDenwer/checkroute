@@ -6,7 +6,7 @@ when they expire. STRAVA_CLIENT_ID / STRAVA_CLIENT_SECRET come from the environm
 
 Flow: the app gets an authorize URL with a one-time state (tied to the user), opens it in an
 auth session; Strava redirects to /api/strava/callback on this server, which exchanges the
-code for tokens and redirects to checkroute://strava, closing the session.
+code for tokens and redirects to rideable://strava, closing the session.
 """
 
 import json
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 CLIENT_ID = os.getenv("STRAVA_CLIENT_ID", "")
 CLIENT_SECRET = os.getenv("STRAVA_CLIENT_SECRET", "")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "https://164-92-129-114.sslip.io")
-APP_RETURN = "checkroute://strava"
+APP_RETURN = "rideable://strava"
 
 AUTHORIZE_URL = "https://www.strava.com/oauth/mobile/authorize"
 TOKEN_URL = "https://www.strava.com/oauth/token"

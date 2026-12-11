@@ -111,7 +111,7 @@ def _fetch_clay_net(lat_lon_pairs: list, timeout: int = 60) -> List[Optional[flo
         ("SCALESIZE", f"X({nx}),Y({ny})"),
     ]
     resp = requests.get(WCS_URL, params=params, timeout=timeout,
-                        headers={"User-Agent": "CheckRouteBot/1.0 (trail moisture analysis)"})
+                        headers={"User-Agent": "RideableBot/1.0 (trail moisture analysis)"})
     resp.raise_for_status()
     if not resp.content.startswith((b"II", b"MM")):
         raise ValueError(f"SoilGrids вернул не TIFF: {resp.content[:120]!r}")

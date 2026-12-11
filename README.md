@@ -1,4 +1,4 @@
-# 🛤 CheckRoute — backend
+# 🛤 Rideable — backend
 
 Predicts whether an unpaved route is rideable: a GPX file or a Komoot tour →
 ground condition at every checkpoint for today and the next 6 days (Open-Meteo
@@ -77,7 +77,7 @@ Every `/api/*` endpoint except login and health requires `Authorization: Bearer 
 | POST | `/api/library/refresh` `{route_id?, force?, kind?}` | recompute stale active routes of a kind (or one route) → job |
 | GET | `/api/strava` | Strava connection of the user: `configured`, `connected`, `athlete` |
 | POST | `/api/strava/connect` | authorize URL (one-time state) for the app's auth session |
-| GET | `/api/strava/callback` | OAuth redirect from Strava → tokens saved (`data/strava.json`) → `checkroute://strava?ok=1` or `?error=` |
+| GET | `/api/strava/callback` | OAuth redirect from Strava → tokens saved (`data/strava.json`) → `rideable://strava?ok=1` or `?error=` |
 | DELETE | `/api/strava` | disconnect (deauthorize, forget tokens) |
 | GET | `/api/strava/activities?page=` | a page of the user's rides in Strava (name, date, km, climb, moving speed), `more` |
 | POST | `/api/analyze/strava` `{activity_id, save?}` | import a ride's recorded track → analysis job (like Komoot; its moving speed becomes the default) |

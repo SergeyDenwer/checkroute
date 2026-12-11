@@ -72,7 +72,7 @@ OVERPASS_FALLBACK_URLS = [
 ]
 
 
-_OVERPASS_HEADERS = {"User-Agent": "CheckRouteBot/1.0 (trail moisture analysis)"}
+_OVERPASS_HEADERS = {"User-Agent": "RideableBot/1.0 (trail moisture analysis)"}
 
 
 _OVERPASS_RETRY_CODES = {400, 406, 502, 503, 504}

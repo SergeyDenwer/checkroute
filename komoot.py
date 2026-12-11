@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 import requests
 
-logger = logging.getLogger("checkroute.komoot")
+logger = logging.getLogger("rideable.komoot")
 
 API = "https://www.komoot.com/api/v007/tours/{id}"
 _TOUR_RE = re.compile(r"/tour/(\d+)")
@@ -48,7 +48,7 @@ def fetch_tour(url: str) -> dict:
         params["share_token"] = token
     try:
         r = requests.get(API.format(id=tour_id), params=params, timeout=30,
-                         headers={"User-Agent": "Mozilla/5.0 (CheckRoute)", "Accept": "application/hal+json"})
+                         headers={"User-Agent": "Mozilla/5.0 (Rideable)", "Accept": "application/hal+json"})
     except requests.RequestException as e:
         logger.warning("komoot %s: %s", tour_id, e)
         raise KomootError("Komoot не ответил, попробуй позже")
@@ -73,7 +73,7 @@ def fetch_speed(url: str) -> Optional[float]:
     try:
         tour_id, token = parse_url(url)
         r = requests.get(API.format(id=tour_id), params={"share_token": token} if token else None,
-                         timeout=20, headers={"User-Agent": "Mozilla/5.0 (CheckRoute)",
+                         timeout=20, headers={"User-Agent": "Mozilla/5.0 (Rideable)",
                                               "Accept": "application/hal+json"})
         if r.status_code != 200:
             return None
@@ -94,6 +94,6 @@ def write_gpx(tour: dict, path: str) -> None:
         rows.append(f'<trkpt lat="{lat:.6f}" lon="{lon:.6f}">{e}</trkpt>')
     with open(path, "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<gpx version="1.1" creator="CheckRoute" xmlns="http://www.topografix.com/GPX/1/1">\n'
+                '<gpx version="1.1" creator="Rideable" xmlns="http://www.topografix.com/GPX/1/1">\n'
                 f'<trk><name>{escape(tour["name"])}</name><trkseg>\n'
                 + "\n".join(rows) + "\n</trkseg></trk>\n</gpx>\n")
