@@ -80,17 +80,23 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
         return s * math.sin(r), s * math.cos(r)
     (x0, y0), (x1, y1) = vec(i0), vec(i1)
     wx, wy = x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
-    ip = i0 + 1 if f > 0 else i0          # hour bucket that contains t
+    ip = i1      # hour bucket after t: at 09:00 sharp the rider is in 09–10, not 08–09
+    pop = hourly.get("precipitation_probability", [None] * len(hourly["time"]))[ip]
+    # the main model's precipitation weighted by the ensemble probability: a week ahead one
+    # model often rains where 3–5 % of the ensemble does (see RW.rain_confidence)
+    conf = RW.rain_confidence(pop)
+    raw = hourly["precipitation"][ip]
     return {
         "temp": lerp("temperature_2m"),
         "feels": lerp("apparent_temperature"),   # "feels like": wind, humidity, sun
         "wind": lerp("wind_speed_10m"),
         "gust": lerp("wind_gusts_10m"),
         "wind_from": math.degrees(math.atan2(wx, wy)) % 360 if (wx or wy) else None,
-        "precip": hourly["precipitation"][ip],
-        "snow": hourly["snowfall"][ip],
+        "precip": None if raw is None else raw * conf,
+        "precip_model": raw,                              # unweighted, for reference
+        "snow": None if hourly["snowfall"][ip] is None else hourly["snowfall"][ip] * conf,
         "cloud": lerp("cloud_cover"),                     # %
-        "pop": hourly.get("precipitation_probability", [None] * len(hourly["time"]))[ip],  # %
+        "pop": pop,                                       # %
     }
 
 
@@ -136,7 +142,8 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
             elif head is not None:
                 cls = "head" if head >= WIND_SIDE_MS else "tail" if head <= -WIND_SIDE_MS else "cross"
         row.update({
-            "temp": _r(w["temp"], 1), "feels": _r(w["feels"], 1), "precip": _r(w["precip"], 1), "snow": _r(w["snow"], 1),
+            "temp": _r(w["temp"], 1), "feels": _r(w["feels"], 1), "precip": _r(w["precip"], 2), "snow": _r(w["snow"], 2),
+            "precip_model": _r(w["precip_model"], 1),
             "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
             "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "side": _r(side, 1),
             "brg": _r(brg, 0), "wind_cls": cls,
@@ -245,7 +252,7 @@ def road_days(payload: dict, start: str, speed_kmh: float) -> list:
             continue
         wet = sum(s for r, s in known
                   if r.get("road") in RW.WET_CLASSES
-                  or (r.get("precip") or 0) * RW.rain_confidence(r.get("pop")) >= RAIN_MMH)
+                  or (r.get("precip") or 0) >= RAIN_MMH)
         pct = round(100 * wet / total)
         level = sum(pct >= t for t in ROAD_DAY_LEVELS)
         out.append({"date": d["date"], "level": level, "wet_pct": pct,
