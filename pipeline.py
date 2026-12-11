@@ -138,7 +138,7 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
 
     # Phase 1a: surfaces + forest canopy — one Overpass request instead of two
     await progress("Покрытие и лес по OSM", 0.15)
-    surfaces, forest_flags = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
+    surfaces, forest_flags, highways = await asyncio.to_thread(fetch_surface_and_forest_batch, lat_lon_pairs)
 
     # Phase 1b: terrain around each point from the DEM: aspect, slope, hollows / ridges
     await progress("Склоны по рельефу", 0.35)
@@ -181,6 +181,16 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
                    "forest": bool(forest_flags[i]) if i < len(forest_flags) else False,
                    "slope": round(slope_degs[i], 1) if i < len(slope_degs) else 0.0}
                   for i in range(len(sampled))]
+    # for the road wetness along the ride: traffic (road type) and terrain shading
+    for i, info in enumerate(point_info):
+        if i < len(highways) and highways[i]:
+            info["hw"] = highways[i]
+        dem = (terrain[i] if i < len(terrain) else None) or {}
+        if dem.get("aspect") is not None and dem.get("slope") is not None:
+            info["aspect"] = round(dem["aspect"])
+            info["tslope"] = round(dem["slope"], 1)
+        if dem.get("tpi") is not None:
+            info["tpi"] = round(dem["tpi"], 1)   # < 0 — hollow (more shade, meltwater)
 
     # Phase 3: simulation (pure computation)
     await progress("Считаю влажность", 0.8)

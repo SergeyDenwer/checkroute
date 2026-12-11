@@ -749,6 +749,19 @@ def _find_surface_for_point(lat: float, lon: float, ways: list, radius_m: float)
     return best[0]
 
 
+def _nearest_highway(lat: float, lon: float, ways: list, radius_m: float):
+    """OSM highway type of the nearest way within radius_m (None when nothing is near)."""
+    best = None
+    for el in ways:
+        geom = el.get("geometry") or []
+        if not geom:
+            continue
+        d = _dist_to_polyline_m(lat, lon, geom)
+        if d <= radius_m and (best is None or d < best[0]):
+            best = (d, el.get("tags", {}).get("highway"))
+    return best[1] if best else None
+
+
 # Track points are ~300 m apart, while Open-Meteo models compute precipitation on
 # 7–11 km cells. Temperature is adjusted for the elevation of each coordinate, so we group
 # no coarser than ~1 km (0.01°): precipitation is not lost, terrain effects on temperature are kept,
@@ -806,7 +819,10 @@ DAILY_VARS = [
 # (temperature, precipitation, wind) at the time each point is reached — see ride_weather.py.
 HOURLY_VARS = ["rain", "showers", "snowfall", "precipitation", "temperature_2m",
                "apparent_temperature", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
-               "cloud_cover", "precipitation_probability"]
+               "cloud_cover", "precipitation_probability",
+               # road wetness (road_wetness.py): drying, dew, snow on the roadside
+               "dew_point_2m", "shortwave_radiation", "direct_radiation", "diffuse_radiation",
+               "snow_depth", "surface_pressure"]
 MAX_LOCATIONS_PER_REQUEST = 50
 
 
@@ -852,11 +868,11 @@ def _om_batch(url: str, cells: list, params: dict) -> list:
 def _recent_for_cells(cells: list) -> list:
     """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S."""
     # version in the name: v2 wind in m/s, v3 full hourly forecast, v4 apparent temperature,
-    # v5 cloud cover and precipitation probability
+    # v5 cloud cover and precipitation probability, v6 radiation / dew point / snow depth
     out = [None] * len(cells)
     missing = []
     for i, (lat, lon) in enumerate(cells):
-        path = os.path.join(WEATHER_DIR, f"recent5_{_cell_key(lat, lon)}.json")
+        path = os.path.join(WEATHER_DIR, f"recent6_{_cell_key(lat, lon)}.json")
         try:
             if time.time() - os.path.getmtime(path) < RECENT_TTL_S:
                 out[i] = _read_json(path)
@@ -873,7 +889,7 @@ def _recent_for_cells(cells: list) -> list:
         })
         for i, d in zip(missing, fresh):
             out[i] = d
-            _write_json(os.path.join(WEATHER_DIR, f"recent5_{_cell_key(*cells[i])}.json"), d)
+            _write_json(os.path.join(WEATHER_DIR, f"recent6_{_cell_key(*cells[i])}.json"), d)
     logger.info("weather recent: %d cells, %d from cache", len(cells), len(cells) - len(missing))
     return out
 
@@ -1293,14 +1309,15 @@ def _fetch_surface_and_forest_batch_net(lat_lon_pairs: list):
     ONE Overpass query for all points: surfaces (highway around:30) +
     forest canopy (natural=wood / landuse=forest within the route bbox).
 
-    Returns (surfaces: List[str], forest_flags: List[bool]) in the same order.
+    Returns (surfaces: List[str], forest_flags: List[bool], highways: List[str | None]) in the
+    same order; highways — the OSM highway type of the nearest road (a proxy for traffic).
 
     Merging two queries into one halves the load on Overpass —
     critical for /batch, where 6 routes × 2 queries = 12 calls → rate limit.
     With the merged query: 6 calls → within the limit.
     """
     if not lat_lon_pairs:
-        return [], []
+        return [], [], []
 
     lats = [lat for lat, lon in lat_lon_pairs]
     lons = [lon for lat, lon in lat_lon_pairs]
@@ -1333,7 +1350,7 @@ out body geom;"""
 
     if not _overpass_wait_for_slot(timeout=120):
         logger.warning("fetch_surface_and_forest_batch: no Overpass slot → error/False")
-        return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
+        return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs), [None] * len(lat_lon_pairs)
 
     elements = None
     for attempt in range(5):
@@ -1348,7 +1365,7 @@ out body geom;"""
 
         if resp.status_code == 429:
             if not _overpass_wait_for_slot(timeout=120):
-                return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
+                return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs), [None] * len(lat_lon_pairs)
             continue
         if resp.status_code in (502, 503, 504):
             delay = min(5 * (attempt + 1), 60)
@@ -1357,13 +1374,13 @@ out body geom;"""
             continue
         if resp.status_code != 200:
             logger.warning("fetch_surface_and_forest_batch HTTP %s → error/False", resp.status_code)
-            return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
+            return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs), [None] * len(lat_lon_pairs)
 
         elements = resp.json().get("elements", [])
         break
 
     if elements is None:
-        return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs)
+        return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs), [None] * len(lat_lon_pairs)
 
     # Split by presence of the highway tag
     highway_elements = [el for el in elements if "highway" in el.get("tags", {})]
@@ -1374,6 +1391,8 @@ out body geom;"""
         _find_surface_for_point(lat, lon, highway_elements, radius_m=30)
         for lat, lon in lat_lon_pairs
     ]
+
+    highways = [_nearest_highway(lat, lon, highway_elements, radius_m=30) for lat, lon in lat_lon_pairs]
 
     # Forest canopy: polygons from forest_elements (at least 3 nodes)
     polygons = [el["geometry"] for el in forest_elements if len(el.get("geometry", [])) >= 3]
@@ -1394,7 +1413,7 @@ out body geom;"""
             len(highway_elements),
         )
 
-    return surfaces, forest_flags
+    return surfaces, forest_flags, highways
 
 
 def fetch_forest_flags_batch(lat_lon_pairs: list) -> list:
@@ -1645,7 +1664,7 @@ def _fetch_terrain_batch_net(lat_lon_pairs: list) -> list:
 # Surface, forest and terrain along a route barely change, while Overpass and
 # Open-Elevation are regularly down. Successful responses are stored on disk keyed by a hash of the points.
 # The kind names carry a version: bump it when the way the cached values are derived changes.
-OSM_CACHE_KIND = "osm2"     # v2: distance to the way line, nearest road wins, tracktype
+OSM_CACHE_KIND = "osm3"     # v2: distance to the way line, nearest road wins, tracktype; v3: highway type
 TERRAIN_CACHE_KIND = "terrain"
 STATIC_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 STATIC_CACHE_TTL_DAYS = int(os.getenv("STATIC_CACHE_TTL_DAYS", "30"))
@@ -1682,22 +1701,23 @@ def _static_cache_put(kind: str, lat_lon_pairs: list, value) -> None:
 
 
 def fetch_surface_and_forest_batch(lat_lon_pairs: list):
-    """Surfaces + forest canopy with a disk cache (see _fetch_surface_and_forest_batch_net)."""
+    """Surfaces, forest canopy and nearest highway type, with a disk cache
+    (see _fetch_surface_and_forest_batch_net)."""
     cached = _static_cache_get(OSM_CACHE_KIND, lat_lon_pairs)
     if cached is not None:
         logger.info("fetch_surface_and_forest_batch: cache hit (%d points)", len(lat_lon_pairs))
-        return cached["surfaces"], cached["forest"]
+        return cached["surfaces"], cached["forest"], cached.get("highways") or [None] * len(lat_lon_pairs)
 
-    surfaces, forest = _fetch_surface_and_forest_batch_net(lat_lon_pairs)
+    surfaces, forest, highways = _fetch_surface_and_forest_batch_net(lat_lon_pairs)
     if surfaces and all(s == "error" for s in surfaces):
         # Overpass unavailable — stale data is better than none
         stale = _static_cache_get(OSM_CACHE_KIND, lat_lon_pairs, allow_stale=True)
         if stale is not None:
             logger.warning("fetch_surface_and_forest_batch: Overpass unavailable, using stale cache")
-            return stale["surfaces"], stale["forest"]
+            return stale["surfaces"], stale["forest"], stale.get("highways") or [None] * len(lat_lon_pairs)
     elif surfaces:
-        _static_cache_put(OSM_CACHE_KIND, lat_lon_pairs, {"surfaces": surfaces, "forest": forest})
-    return surfaces, forest
+        _static_cache_put(OSM_CACHE_KIND, lat_lon_pairs, {"surfaces": surfaces, "forest": forest, "highways": highways})
+    return surfaces, forest, highways
 
 
 def fetch_terrain_batch(lat_lon_pairs: list) -> list:

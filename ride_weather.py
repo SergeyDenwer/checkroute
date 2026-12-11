@@ -13,6 +13,7 @@ Weather comes from the per-cell cache shared with the moisture model
 import math
 from datetime import datetime, timedelta
 
+import road_wetness as RW
 import trail_moisture_v4 as T
 
 DEFAULT_SPEED_KMH = 18.0
@@ -104,8 +105,10 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
     bearings = _travel_bearings(points)
 
     out = []
+    arrivals = []
     for p, ci, brg in zip(points, index, bearings):
         t = t0 + timedelta(hours=p["km"] / speed_kmh)
+        arrivals.append(t)
         w = _hourly_at(recent[ci]["hourly"], idx_maps[ci], t)
         row = {"km": p["km"], "t": t.strftime("%H:%M")}
         if w is None:
@@ -130,6 +133,18 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dic
             "cloud": _r(w["cloud"], 0), "pop": w["pop"],
         })
         out.append(row)
+    # water on the asphalt at arrival (paved points only)
+    try:
+        road = RW.road_along(points, index, recent, arrivals)
+    except Exception:
+        T.logger.exception("road wetness failed")
+        road = [None] * len(points)
+    for row, rd in zip(out, road):
+        if rd is not None and not row.get("beyond"):
+            row["road"] = rd["cls"]
+            row["road_w"] = rd["w"]
+            if "dry_t" in rd:
+                row["road_dry_t"] = rd["dry_t"]
     return {"date": date, "start": start, "speed": speed_kmh,
             "finish": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).strftime("%H:%M"),
             "finish_next_day": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).date() > t0.date(),
@@ -174,4 +189,27 @@ def _summary(rows: list, speed: float) -> dict:
         "cloud_mean": round(sum(clouds) / len(clouds)) if clouds else None,
         "pop_max": max(pops) if pops else None,
         "partial": len(known) < len(rows),      # part of the ride is beyond the forecast
+        **_road_summary(rows, steps),
+    }
+
+
+def _road_summary(rows: list, steps: list) -> dict:
+    """Share of the paved distance by road state, and when the wet asphalt dries."""
+    paved = [(r, s) for r, s in zip(rows, steps) if r.get("road")]
+    total = sum(s for _, s in paved)
+    if not total:
+        return {}
+
+    def pct(classes):
+        return round(100 * sum(s for r, s in paved if r["road"] in classes) / total)
+
+    dry_ts = [r["road_dry_t"] for r, _ in paved if r.get("road_dry_t")]
+    return {
+        "road_paved_km": round(total, 1),
+        "road_wet_pct": pct(RW.WET_CLASSES),
+        "road_damp_pct": pct({"damp", "melt"}),
+        "road_melt_pct": pct({"melt"}),
+        "road_ice_pct": pct({"ice"}),
+        "road_snow_pct": pct({"snow"}),
+        "road_dry_t": max(dry_ts) if dry_ts else None,   # all of the wet part is dry by then
     }

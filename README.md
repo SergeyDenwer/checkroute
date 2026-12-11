@@ -25,6 +25,7 @@ snapshot is kept separately.
 | `soilgrids.py` | clay fraction from SoilGrids (GeoTIFF) |
 | `route_library.py` | saved routes ("Мои маршруты"), `data/library.json` + GPX |
 | `ride_weather.py` | weather along the ride at arrival time |
+| `road_wetness.py` | water on the asphalt at arrival time: hourly bucket (rain, dew, evaporation, snow, roadside melt, traffic by OSM road type) — prototype |
 | `analysis_store.py` | stored analyses, `cache/analyses/` |
 
 `data/` holds persistent data (never delete); `cache/` is disposable.
@@ -50,7 +51,7 @@ Every `/api/*` endpoint except login and health requires either
 | POST | `/api/analyze/gpx` multipart `file, name?, save?` | → job |
 | GET | `/api/jobs`, `/api/jobs/{id}` | active jobs / status: `status, stage, progress, aid, route_id, error` |
 | GET | `/api/analyses/{aid}` | full analysis (days, points, stretches, model layers) |
-| GET | `/api/analyses/{aid}/ride?date&start?&speed?&rid?` | weather at each point at arrival time (start + km / speed): temperature, precipitation (+ probability, cloud cover), wind vs direction of travel; defaults from the saved route, then Komoot's planned speed |
+| GET | `/api/analyses/{aid}/ride?date&start?&speed?&rid?` | weather at each point at arrival time (start + km / speed): temperature, precipitation (+ probability, cloud cover), wind vs direction of travel, road state on paved points (dry / damp / wet / water / rain / melt / ice / snow); defaults from the saved route, then Komoot's planned speed |
 | GET | `/api/library` | saved routes with per-day verdicts, `fresh`, `archived`, `kind` (gravel / paved), `ground_share`; `active`, `active_by_kind`, `max_active` |
 | POST | `/api/library` `{aid, name?}` | save an analysed GPX |
 | PATCH | `/api/library/{id}` `{name?, archived?, ride_start?, ride_speed?}` | rename / archive (409 when the active list is full) / ride settings |
