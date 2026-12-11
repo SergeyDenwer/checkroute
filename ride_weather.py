@@ -95,9 +95,10 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
 
 
 def _weather(payload: dict):
-    """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses)."""
+    """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses,
+    road wetness cache shared across dates)."""
     cells, index = T._group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
-    return index, T._recent_for_cells(cells)
+    return index, T._recent_for_cells(cells), {}
 
 
 def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weather=None) -> dict:
@@ -106,7 +107,10 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
     across several dates."""
     points = payload["points"]
     t0 = datetime.fromisoformat(f"{date}T{start}")
-    index, recent = weather or _weather(payload)
+    if weather:
+        index, recent, road_cache = weather
+    else:
+        (index, recent, _), road_cache = _weather(payload), None
     idx_maps = [{t: k for k, t in enumerate(r["hourly"]["time"])} for r in recent]
     bearings = _travel_bearings(points)
 
@@ -141,7 +145,7 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
         out.append(row)
     # water on the asphalt at arrival (paved points only)
     try:
-        road = RW.road_along(points, index, recent, arrivals)
+        road = RW.road_along(points, index, recent, arrivals, road_cache)
     except Exception:
         T.logger.exception("road wetness failed")
         road = [None] * len(points)
@@ -240,7 +244,8 @@ def road_days(payload: dict, start: str, speed_kmh: float) -> list:
             out.append({"date": d["date"], "level": None})
             continue
         wet = sum(s for r, s in known
-                  if r.get("road") in RW.WET_CLASSES or (r.get("precip") or 0) >= RAIN_MMH)
+                  if r.get("road") in RW.WET_CLASSES
+                  or (r.get("precip") or 0) * RW.rain_confidence(r.get("pop")) >= RAIN_MMH)
         pct = round(100 * wet / total)
         level = sum(pct >= t for t in ROAD_DAY_LEVELS)
         out.append({"date": d["date"], "level": level, "wet_pct": pct,

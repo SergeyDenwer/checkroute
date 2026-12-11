@@ -54,6 +54,14 @@ TRAFFIC = {
 # Snow ploughed off the road per hour by road type. TUNE
 PLOUGH = {"motorway": 0.5, "trunk": 0.5, "primary": 0.4, "secondary": 0.3, "tertiary": 0.15}
 
+POP_FULL = 30          # %: precipitation counts in full from this probability on
+
+
+def rain_confidence(pop) -> float:
+    """Weight of the forecast precipitation by its probability (1 when unknown)."""
+    return 1.0 if pop is None else max(0.0, min(1.0, pop / POP_FULL))
+
+
 PAVED = {"asphalt", "paved", "concrete", "concrete:plates", "concrete:lanes", "paving_stones",
          "sett", "chipseal", "metal", "wood"}
 
@@ -152,10 +160,12 @@ def _site_key(site: dict):
 
 
 def simulate(hourly: dict, i0: int, i1: int, lat: float, lon: float, utc_offset_s: int,
-             elevation_m: float, site: dict) -> list:
+             elevation_m: float, site: dict, sun: dict = None) -> list:
     """Run the bucket over hours i0..i1 (inclusive) of an Open-Meteo hourly block.
-    Returns per hour: {"w", "s", "ice", "melt", "rain"} at the end of that hour."""
+    Returns per hour: {"w", "s", "ice", "melt", "rain"} at the end of that hour.
+    sun — cache of the sun position per hour index, shared by the sites of one cell."""
     H = hourly
+    sun = {} if sun is None else sun
 
     def get(k, i, d=0.0):
         arr = H.get(k)
@@ -167,9 +177,10 @@ def simulate(hourly: dict, i0: int, i1: int, lat: float, lon: float, utc_offset_
     w = s = 0.0
     out = []
     for i in range(i0, i1 + 1):
-        t_local = datetime.fromisoformat(H["time"][i])
-        t_mid = t_local - timedelta(minutes=30) - timedelta(seconds=utc_offset_s)
-        el, az = sun_position(t_mid, lat, lon)
+        if i not in sun:
+            t_mid = datetime.fromisoformat(H["time"][i]) - timedelta(minutes=30, seconds=utc_offset_s)
+            sun[i] = sun_position(t_mid, lat, lon)
+        el, az = sun[i]
         ta = get("temperature_2m", i)
         td = get("dew_point_2m", i, ta - 3)
         u10 = get("wind_speed_10m", i)
@@ -183,8 +194,11 @@ def simulate(hourly: dict, i0: int, i1: int, lat: float, lon: float, utc_offset_
                    + diffuse * (0.6 if site["forest"] else 1.0) * sky_open)
         ts = _surface_temp(ta, rs_road, cloud, u10, el > 0)
 
-        precip = get("precipitation", i)
-        liquid = get("rain", i) + get("showers", i)
+        # far-ahead hours: the deterministic model may rain where the ensemble says 0–5 %,
+        # so precipitation is weighted by its probability below POP_FULL
+        conf = rain_confidence(get("precipitation_probability", i, None))
+        precip = get("precipitation", i) * conf
+        liquid = (get("rain", i) + get("showers", i)) * conf
         snow_we = max(0.0, precip - liquid)
         raining = liquid >= RAIN_MIN
         if raining:
@@ -252,10 +266,20 @@ def classify(w: float, s: float, ice: bool, melt: bool, rain: bool) -> str:
 WET_CLASSES = {"rain", "water", "wet"}
 
 
-def road_along(points: list, cell_index: list, recent: list, arrivals: list) -> list:
+def road_along(points: list, cell_index: list, recent: list, arrivals: list, cache: dict = None) -> list:
     """Road state at the arrival time of each point (None for unpaved / unknown points).
-    recent — Open-Meteo responses per cell, arrivals — local datetime per point (or None)."""
-    sims = {}
+    recent — Open-Meteo responses per cell, arrivals — local datetime per point (or None).
+    cache — a dict kept across calls with the same weather (several dates of one route):
+    then each site is simulated once over the whole hourly block."""
+    full = cache is not None
+    cache = {} if cache is None else cache
+    sims = cache.setdefault("sims", {})
+    suns = cache.setdefault("sun", {})
+    first_last = {}
+    for a, c in zip(arrivals, cell_index):
+        if a is not None:
+            f, l = first_last.get(c, (a, a))
+            first_last[c] = (min(f, a), max(l, a))
     out = []
     for p, ci, t in zip(points, cell_index, arrivals):
         if t is None or not is_paved(p.get("surface")):
@@ -267,15 +291,18 @@ def road_along(points: list, cell_index: list, recent: list, arrivals: list) -> 
         site = _site(p)
         key = (ci, _site_key(site))
         if key not in sims:
-            # simulate from SPINUP_H before the first arrival in this cell to 24 h after the last
-            first = min(a for a, c in zip(arrivals, cell_index) if c == ci and a is not None)
-            last = max(a for a, c in zip(arrivals, cell_index) if c == ci and a is not None)
-            start = (first - timedelta(hours=SPINUP_H)).strftime("%Y-%m-%dT%H:00")
-            end = (last + timedelta(hours=25)).strftime("%Y-%m-%dT%H:00")
-            i0 = next((k for k, tt in enumerate(times) if tt >= start), 0)
-            i1 = max(i0, next((k for k, tt in enumerate(times) if tt >= end), len(times) - 1))
+            if full:
+                i0, i1 = 0, len(times) - 1        # the whole block: past days are the spin-up
+            else:
+                # from SPINUP_H before the first arrival in this cell to 24 h after the last
+                first, last = first_last[ci]
+                start = (first - timedelta(hours=SPINUP_H)).strftime("%Y-%m-%dT%H:00")
+                end = (last + timedelta(hours=25)).strftime("%Y-%m-%dT%H:00")
+                i0 = next((k for k, tt in enumerate(times) if tt >= start), 0)
+                i1 = max(i0, next((k for k, tt in enumerate(times) if tt >= end), len(times) - 1))
             sims[key] = (i0, simulate(H, i0, i1, r["latitude"], r["longitude"],
-                                      r.get("utc_offset_seconds", 0), r.get("elevation", 0), site))
+                                      r.get("utc_offset_seconds", 0), r.get("elevation", 0), site,
+                                      suns.setdefault(ci, {})))
         i0, sim = sims[key]
         # the hour that contains the arrival: values at its end
         h_end = (t.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1 if t.minute or t.second else 0))
