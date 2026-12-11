@@ -12,8 +12,7 @@ import threading
 from datetime import datetime, timedelta
 
 from route_result import (
-    RouteCardData, ForecastRow, RouteMapData, MapDay,
-    compute_condition_index, verdict_from_ci,
+    RouteCardData, RouteMapData, MapDay, mud_share, verdict_level,
 )
 
 import analysis_store
@@ -51,14 +50,6 @@ logger = logging.getLogger("checkroute.pipeline")
 # An analysis of a route from "my routes" newer than this is considered valid
 REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "120"))
 
-VERDICT_LABELS = {
-    0: "ДОЖДЬ",
-    1: "НЕЛЬЗЯ",
-    2: "СКОРЕЕ НЕЛЬЗЯ",
-    3: "СКОРЕЕ МОЖНО",
-    4: "МОЖНО",
-}
-
 # Precipitation threshold for the RAIN (ДОЖДЬ) status in the forecast (mm, mean over route points)
 RAIN_DAY_MM = float(os.getenv("RAIN_DAY_MM", "3"))
 
@@ -69,15 +60,13 @@ async def _no_progress(text: str, frac: float = None):
 
 
 DAYS_RU = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
-VERDICT_EMOJI = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
 
 
 def _day_level(ds: dict) -> int:
     """Verdict for a forecast day: 0 = rain, 1…4 by the mud share of unpaved distance."""
     if ds.get("avg_rain", 0) >= RAIN_DAY_MM:
         return 0
-    ci = compute_condition_index(ds["dry_pct"], ds["wet_pct"], ds["mud_pct"], ds["swamp_pct"])
-    return verdict_from_ci(ci)[1]
+    return verdict_level(mud_share(ds["mud_pct"], ds["swamp_pct"]))
 
 
 def _day_label(day, today) -> str:
@@ -133,20 +122,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     total = len(sampled)
     await progress(f"Анализирую {total} контрольных точек", 0.05)
 
-    # Surface icons for the live log
-    _SURFACE_ICONS = {
-        "asphalt": "🛣", "paved": "🛣", "concrete": "🛣",
-        "gravel": "🪨", "fine_gravel": "🪨", "compacted": "🪨",
-        "ground": "🌱", "dirt": "🌱", "unpaved": "🌱", "grass": "🌿",
-        "sand": "🏖", "mud": "💧", "rock": "⛰",
-    }
-
-    def _surface_icon(s: str) -> str:
-        return _SURFACE_ICONS.get(s, "❓")
-
     results = []
-    errors = 0
-    skipped_paved = 0
     # Status of each checkpoint for the map (including asphalt and skipped ones)
     point_status = ["nodata"] * len(sampled)
 
@@ -210,7 +186,6 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
 
     # Phase 3: simulation (pure computation)
     await progress("Считаю влажность", 0.8)
-    progress_lines: list[str] = []
 
     for idx, (lat, lon, elev, dist_km) in enumerate(sampled):
         surface   = surfaces[idx]
@@ -219,20 +194,14 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
         _dem      = (terrain[idx] if idx < len(terrain) else None) or {}
         aspect_deg, terrain_slope_deg, tpi_m = _dem.get("aspect"), _dem.get("slope"), _dem.get("tpi")
         try:
-            if surface == "error":
-                skipped_paved += 1
-                progress_lines.append(f"  км {dist_km:.1f} — ⚠️ нет данных OSM")
+            if surface == "error":          # no OSM data: stays "nodata"
                 continue
             if surface in PAVED_SURFACES:
-                skipped_paved += 1
                 point_status[idx] = "paved"
-                progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} (пропущено)")
                 continue
 
             weather = weather_by_index.get(idx)
             if weather is None:
-                errors += 1
-                progress_lines.append(f"  км {dist_km:.1f} — ❌ нет данных погоды")
                 continue
 
             point_soil = apply_surface_modifiers(SOIL_PARAMS, surface,
@@ -244,7 +213,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
                                                  tpi_m=tpi_m)
             state = simulate_moisture(weather, point_soil)
             status_label, status_key = state["status_label"], state["status_key"]
-            logger.info(
+            logger.debug(            # one line per checkpoint: hundreds per route
                 "point km=%.1f surface=%s forest=%s slope=%.1f° aspect=%s "
                 "cap=%.2f desorpt=%.2f eto_f=%.2f ddf=%.1f clay=%.0f%% relief=%+.2f "
                 "moisture=%.2f capacity=%.2f idx=%.2f frost=%s snow_cover=%.1f → %s",
@@ -288,11 +257,8 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
                 point_info[idx]["relief"] = "hollow"
             elif point_soil["relief_w"] <= -0.4:
                 point_info[idx]["relief"] = "ridge"
-            progress_lines.append(f"  км {dist_km:.1f} — {_surface_icon(surface)} {surface} → {status_label}")
         except Exception as e:
-            errors += 1
-            logger.warning(f"Point {idx} error: {e}")
-            progress_lines.append(f"  км {dist_km:.1f} — ❌ ошибка")
+            logger.warning("Point %d error: %r", idx, e)
 
     # all asphalt (no unpaved point at all): nothing to simulate, but the route is still
     # worth saving — the road tab only needs the weather along the ride
@@ -301,23 +267,16 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
         return None, "❌ Не удалось получить данные погоды ни для одной точки"
 
     agg = aggregate_status(results)
-    dry_pct   = agg.get("dry",   {}).get("percent", 0)
-    wet_pct   = agg.get("wet",   {}).get("percent", 0)
-    mud_pct   = agg.get("mud",   {}).get("percent", 0)
-    swamp_pct = agg.get("swamp", {}).get("percent", 0)
-
-    ci = compute_condition_index(dry_pct, wet_pct, mud_pct, swamp_pct)
-    _, verdict_level = verdict_from_ci(ci)
+    today_level = verdict_level(mud_share(agg.get("mud", {}).get("percent", 0),
+                                          agg.get("swamp", {}).get("percent", 0)))
 
     # If it is raining now or within the next 2 hours, the verdict is RAIN (ДОЖДЬ)
     if rain_now:
-        verdict_level = 0
+        today_level = 0
         logger.info("Rain now detected (%.2f mm/3h) — overriding verdict to ДОЖДЬ", rain_now_mm)
 
-    # Build forecast rows — 7 days in chronological order,
-    # and each point's per-day state for the map (today + 6 days)
-    forecast_rows = []
-    forecast_info = forecast_trail_drying(results, verbose=False) if results else None
+    # Each point's per-day state for the map (today + 6 days)
+    forecast_info = forecast_trail_drying(results) if results else None
     soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results) if results else None
     second_opinion = soil_second_opinion(results, soil_ref) if soil_ref else None
     if second_opinion:
@@ -326,7 +285,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     phase_today = [None] * len(point_status)
     for r in results:
         phase_today[r["idx"]] = r.get("phase")
-    map_days = [MapDay(date=today.isoformat(), label="сегодня", level=verdict_level,
+    map_days = [MapDay(date=today.isoformat(), label="сегодня", level=today_level,
                        statuses=list(point_status),
                        moisture=[info.get("moisture_pct") for info in point_info],
                        phases=phase_today)]
@@ -335,31 +294,22 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
         per_point = forecast_info.get("per_point", [])
 
         for ds in forecast_info["daily_stats"]:
-            if len(forecast_rows) >= 7:
+            if len(map_days) >= 7:
                 break
             ds_date = datetime.strptime(ds["date"], "%Y-%m-%d").date()
             if ds_date <= today:
                 continue  # today is already shown as the current status
             level = _day_level(ds)
-            date_label = _day_label(ds_date, today)
-
-            forecast_rows.append(ForecastRow(
-                level=level,
-                label=VERDICT_LABELS[level],
-                date_str=date_label,
-            ))
-
-            if len(map_days) < 7:
-                statuses = ["paved" if st == "paved" else "nodata" for st in point_status]
-                moisture = [None] * len(point_status)
-                phases = [None] * len(point_status)
-                for point, by_date in per_point:
-                    if ds["date"] in by_date:
-                        i = point["idx"]
-                        statuses[i], moisture[i], phases[i] = by_date[ds["date"]]
-                map_days.append(MapDay(date=ds["date"], label=date_label, level=level,
-                                       statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
-                                       moisture=moisture, phases=phases))
+            statuses = ["paved" if st == "paved" else "nodata" for st in point_status]
+            moisture = [None] * len(point_status)
+            phases = [None] * len(point_status)
+            for point, by_date in per_point:
+                if ds["date"] in by_date:
+                    i = point["idx"]
+                    statuses[i], moisture[i], phases[i] = by_date[ds["date"]]
+            map_days.append(MapDay(date=ds["date"], label=_day_label(ds_date, today), level=level,
+                                   statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
+                                   moisture=moisture, phases=phases))
 
     if all_paved:
         for k in range(1, 7):
@@ -373,17 +323,6 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     card_data = RouteCardData(
         route_name=route_name or "Маршрут",
         length_km=round(total_distance, 1),
-        condition_index=ci,
-        verdict_text=VERDICT_LABELS[verdict_level],
-        verdict_level=verdict_level,
-        dry_pct=dry_pct,
-        wet_pct=wet_pct,
-        mud_pct=mud_pct,
-        swamp_pct=swamp_pct,
-        forecast_rows=forecast_rows,
-        points_sampled=len(sampled),
-        points_analyzed=len(results),
-        rain_now=rain_now,
         map_data=RouteMapData(
             track=[(p[0], p[1]) for p in points],
             points=[(s[3], st) for s, st in zip(sampled, point_status)],

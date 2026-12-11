@@ -18,12 +18,8 @@ import trail_moisture_v4 as T
 
 DEFAULT_SPEED_KMH = 18.0
 DEFAULT_START = "09:00"
-# Along-track wind component that counts as head/tail wind, m/s
-WIND_SIDE_MS = 1.5
-# Calm below this wind speed, m/s
-CALM_MS = 2.0
-# Precipitation that counts as "rain on the way", mm/h
-RAIN_MMH = 0.2
+# Precipitation that counts as "rain on the way", mm/h (the same as raining on the road)
+RAIN_MMH = RW.RAINING_MMH
 
 
 def _bearing(lat1, lon1, lat2, lon2) -> float:
@@ -93,7 +89,6 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
         "gust": lerp("wind_gusts_10m"),
         "wind_from": math.degrees(math.atan2(wx, wy)) % 360 if (wx or wy) else None,
         "precip": None if raw is None else raw * conf,
-        "precip_model": raw,                              # unweighted, for reference
         "snow": None if hourly["snowfall"][ip] is None else hourly["snowfall"][ip] * conf,
         "cloud": lerp("cloud_cover"),                     # %
         "pop": pop,                                       # %
@@ -146,21 +141,14 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
             out.append(row)
             continue
         head = side = None
-        cls = None
-        if w["wind"] is not None:
-            if w["wind_from"] is not None and brg is not None:
-                head = w["wind"] * math.cos(math.radians(w["wind_from"] - brg))
-                side = w["wind"] * math.sin(math.radians(w["wind_from"] - brg))
-            if w["wind"] < CALM_MS:
-                cls = "calm"
-            elif head is not None:
-                cls = "head" if head >= WIND_SIDE_MS else "tail" if head <= -WIND_SIDE_MS else "cross"
+        if w["wind"] is not None and w["wind_from"] is not None and brg is not None:
+            head = w["wind"] * math.cos(math.radians(w["wind_from"] - brg))
+            side = w["wind"] * math.sin(math.radians(w["wind_from"] - brg))
         row.update({
             "temp": _r(w["temp"], 1), "feels": _r(w["feels"], 1), "precip": _r(w["precip"], 2), "snow": _r(w["snow"], 2),
-            "precip_model": _r(w["precip_model"], 1),
             "wind": _r(w["wind"], 1), "gust": _r(w["gust"], 1),
             "wind_from": _r(w["wind_from"], 0), "head": _r(head, 1), "side": _r(side, 1),
-            "brg": _r(brg, 0), "wind_cls": cls,
+            "brg": _r(brg, 0),
             "cloud": _r(w["cloud"], 0), "pop": w["pop"],
         })
         out.append(row)
@@ -198,10 +186,6 @@ def _summary(rows: list, speed: float) -> dict:
     feels = [r["feels"] for r in known if r.get("feels") is not None]
     # each point stands for the distance to the next one
     steps = [(rows[i + 1]["km"] - rows[i]["km"]) if i + 1 < len(rows) else 0 for i in range(len(rows))]
-    total = sum(s for r, s in zip(rows, steps) if not r.get("beyond")) or 1.0
-
-    def share(cls):
-        return round(100 * sum(s for r, s in zip(rows, steps) if r.get("wind_cls") == cls) / total)
 
     wet = [r for r in known if (r.get("precip") or 0) >= RAIN_MMH]
     rain_mm = sum((r.get("precip") or 0) * s / speed for r, s in zip(rows, steps) if not r.get("beyond"))
@@ -218,8 +202,6 @@ def _summary(rows: list, speed: float) -> dict:
         "rain_km": round(sum(s for r, s in zip(rows, steps) if (r.get("precip") or 0) >= RAIN_MMH), 1),
         "rain_mm": round(rain_mm, 1),          # roughly what falls on the rider
         "snow": any((r.get("snow") or 0) > 0 for r in known),
-        "head_pct": share("head"), "tail_pct": share("tail"),
-        "cross_pct": share("cross"), "calm_pct": share("calm"),
         "gust_max": max(gusts) if gusts else None,
         "cloud_mean": round(sum(clouds) / len(clouds)) if clouds else None,
         "pop_max": max(pops) if pops else None,

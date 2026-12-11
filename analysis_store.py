@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Callable, List, Optional, Set
 
-from route_result import RouteMapData, bad_stretches, nearest_point_index, stretch_trend
+from route_result import VERDICT_LABELS, RouteMapData, bad_stretches, nearest_point_index, stretch_trend
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,6 @@ STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "a
 MAX_STORED = int(os.getenv("MAX_STORED_ANALYSES", "200"))
 TRACK_MIN_STEP_KM = 0.015   # track thinning: points no closer than ~15 m
 
-VERDICT_LABELS = {0: "ДОЖДЬ", 1: "НЕЛЬЗЯ", 2: "СКОРЕЕ НЕЛЬЗЯ", 3: "СКОРЕЕ МОЖНО", 4: "МОЖНО"}
 
 
 def _thin_track(track, cum):
@@ -97,9 +96,6 @@ def build_payload(route_name: str, card_data) -> dict:
         "snow_now": md.snow_now,
         "length_km": card_data.length_km,
         "step_km": md.step_km,
-        "condition_index": card_data.condition_index,
-        "pct": [round(card_data.dry_pct), round(card_data.wet_pct),
-                round(card_data.mud_pct), round(card_data.swamp_pct)],
         "track": track,
         "points": points,
         "days": days,

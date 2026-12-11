@@ -25,6 +25,8 @@ The coefficients marked TUNE are guesses to check against what riders actually s
 import math
 from datetime import datetime, timedelta
 
+from trail_moisture_v4 import PAVED_SURFACES
+
 # ── Constants ────────────────────────────────────────────────────────────────
 
 W_MAX = 1.0            # mm the surface holds; the rest runs off within the hour (RoadSurf 1+1, METRo 0.2)
@@ -62,12 +64,9 @@ def rain_confidence(pop) -> float:
     return 1.0 if pop is None else max(0.0, min(1.0, pop / POP_FULL))
 
 
-PAVED = {"asphalt", "paved", "concrete", "concrete:plates", "concrete:lanes", "paving_stones",
-         "sett", "chipseal", "metal", "wood"}
-
-
 def is_paved(surface) -> bool:
-    return surface in PAVED
+    """Surfaces come normalised by the model (chipseal → asphalt, paving stones → sett …)."""
+    return surface in PAVED_SURFACES
 
 
 # ── Sun ──────────────────────────────────────────────────────────────────────

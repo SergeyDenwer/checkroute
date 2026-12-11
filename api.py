@@ -105,12 +105,6 @@ def require_user(authorization: str = Header(default=""),
 
 app = FastAPI(title="CheckRoute API", docs_url=None, redoc_url=None, openapi_url=None)
 
-# routes saved before gravel / paved kinds existed
-try:
-    route_library.backfill_kinds()
-except Exception:
-    logging.getLogger(__name__).exception("backfill kinds")
-
 
 @app.get("/api/analyses")
 def recent_analyses(user: dict = Depends(require_user)):

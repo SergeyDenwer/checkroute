@@ -227,22 +227,6 @@ def _active_aids() -> set:
 analysis_store.protected_ids = _active_aids
 
 
-def backfill_kinds() -> int:
-    """Set the kind of routes saved before kinds existed (from their latest analysis)."""
-    with _locked():
-        items = _load()
-        n = 0
-        for r in items:
-            if "kind" not in r and r.get("last_aid"):
-                payload = analysis_store.load(r["last_aid"])
-                if payload:
-                    r["kind"] = analysis_store.route_kind(payload)
-                    n += 1
-        if n:
-            _write(items)
-    return n
-
-
 def find_by_aid(aid: str) -> Optional[dict]:
     return next((r for r in list_routes() if r.get("last_aid") == aid), None)
 

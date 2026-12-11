@@ -9,43 +9,26 @@ import os
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+from trail_moisture_v4 import STATUS_THRESHOLDS
+
 BAD_STATUSES = {"mud", "swamp"}
 
 
 # ─────────────────────────────── Verdict ─────────────────────────────────────
 
 @dataclass
-class ForecastRow:
-    """Single row in the forecast section."""
-    level:    int   # 1 = can't ride … 4 = can ride
-    label:    str   # "НЕЛЬЗЯ", "СКОРЕЕ МОЖНО", …
-    date_str: str   # "сегодня"  or  "12.03 (через 8 дней)"
-
-
-@dataclass
 class RouteCardData:
-    route_name:      str
-    length_km:       float          # kilometres, e.g. 23.4
-    condition_index: int            # 0 (perfectly dry) → 100 (fully swamped)
-    verdict_text:    str            # "НЕЛЬЗЯ" / "СКОРЕЕ НЕЛЬЗЯ" / "СКОРЕЕ МОЖНО" / "МОЖНО"
-    verdict_level:   int            # 1 – 4
-    dry_pct:         float = 0.0   # status distribution, %
-    wet_pct:         float = 0.0
-    mud_pct:         float = 0.0
-    swamp_pct:       float = 0.0
-    forecast_rows:   List[ForecastRow] = field(default_factory=list)
-    points_sampled:  int   = 0     # total sampled checkpoints
-    points_analyzed: int   = 0     # after skipping paved ones
-    rain_now:        bool  = False  # raining right now — hide the gauge/state
-    map_data:        Optional[object] = None  # RouteMapData: track and per-day state
+    route_name: str
+    length_km:  float                    # kilometres, e.g. 23.4
+    map_data:   Optional[object] = None  # RouteMapData: track and per-day state
 
 
-def compute_condition_index(
-    dry_pct: float,
-    wet_pct: float,
-    mud_pct: float,
-    swamp_pct: float,
-) -> int:
+# Day verdict, 0 (rain) … 4 (go): labels in the payload (the Mini App shows them) and push emoji
+VERDICT_LABELS = {0: "ДОЖДЬ", 1: "НЕЛЬЗЯ", 2: "СКОРЕЕ НЕЛЬЗЯ", 3: "СКОРЕЕ МОЖНО", 4: "МОЖНО"}
+VERDICT_EMOJI = {4: "✅", 3: "🟢", 2: "🟠", 1: "🔴", 0: "🌧"}
+
+
+def mud_share(mud_pct: float, swamp_pct: float) -> int:
     """
     Share of mud and slop in the unpaved distance, 0–100 %.
     Checkpoints are evenly spaced; asphalt is excluded from the denominator:
@@ -55,20 +38,17 @@ def compute_condition_index(
     return min(100, max(0, round(mud_pct + swamp_pct)))
 
 
-# Verdict thresholds by mud share, %. Adjustable via env without a restart:
-# MUD_CAN_RIDE, MUD_PROBABLY_CAN, MUD_PROBABLY_CANNOT
-def verdict_from_ci(ci: int) -> tuple:
-    """
-    Verdict from the mud share. Returns (emoji_text, level), level 1 (no-go) … 4 (go).
-    The thresholds are initial values, to be tuned on real rides.
-    """
-    can      = int(os.getenv("MUD_CAN_RIDE",        "10"))
-    prob_can = int(os.getenv("MUD_PROBABLY_CAN",    "25"))
-    prob_no  = int(os.getenv("MUD_PROBABLY_CANNOT", "45"))
-    if ci <= can:       return "✅ МОЖНО",          4
-    if ci <= prob_can:  return "🟢 СКОРЕЕ МОЖНО",   3
-    if ci <= prob_no:   return "🟠 СКОРЕЕ НЕЛЬЗЯ",  2
-    return                     "🔴 НЕЛЬЗЯ",          1
+# Verdict thresholds by mud share, % (env, read at each call): MUD_CAN_RIDE,
+# MUD_PROBABLY_CAN, MUD_PROBABLY_CANNOT. Initial values, to be tuned on real rides.
+def verdict_level(share: int) -> int:
+    """Verdict level from the mud share: 1 (no-go) … 4 (go)."""
+    if share <= int(os.getenv("MUD_CAN_RIDE", "10")):
+        return 4
+    if share <= int(os.getenv("MUD_PROBABLY_CAN", "25")):
+        return 3
+    if share <= int(os.getenv("MUD_PROBABLY_CANNOT", "45")):
+        return 2
+    return 1
 
 
 # ─────────────────────────────── Per-day track ────────────────────────────────
@@ -107,8 +87,8 @@ class MapDay:
 
 # ─────────────────────────────── Muddy sections ─────────────────────────────
 
-# Lower bound of "mud" in % of layer capacity (see STATUS_THRESHOLDS in the model)
-MUD_FROM_PCT = 45
+# Lower bound of "mud" on the wetness index scale, %
+MUD_FROM_PCT = round(100 * next(t for t, _, key in STATUS_THRESHOLDS if key == "wet"))
 
 
 @dataclass
@@ -153,10 +133,6 @@ class Stretch:
     @property
     def length_km(self) -> float:
         return self.end_km - self.start_km
-
-    @property
-    def mid_km(self) -> float:
-        return (self.start_km + self.end_km) / 2
 
 
 MAX_GAP_KM = 0.5   # a short clean gap inside mud does not split the section

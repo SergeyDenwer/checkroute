@@ -23,6 +23,7 @@ import komoot as komoot_api
 import pipeline
 import push
 import route_library
+from route_result import VERDICT_EMOJI, VERDICT_LABELS
 from trail_moisture_v4 import WeatherLimitError
 
 logger = logging.getLogger("checkroute.jobs")
@@ -126,8 +127,8 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             _update(job, archived=bool(item.get("archived")))
         _update(job, aid=aid, route_id=route_id, stage="Готово")
         day = card.map_data.days[0] if card.map_data.days else None
-        verdict = pipeline.VERDICT_LABELS.get(day.level, "") if day else ""
-        _finish(job, f"{pipeline.VERDICT_EMOJI.get(day.level, '') if day else ''} {name}",
+        verdict = VERDICT_LABELS.get(day.level, "") if day else ""
+        _finish(job, f"{VERDICT_EMOJI.get(day.level, '') if day else ''} {name}",
                 f"Сегодня: {verdict.lower()}" if verdict else "Анализ готов", ok=True)
     except Exception as e:
         logger.exception("analysis job %s", job["id"])

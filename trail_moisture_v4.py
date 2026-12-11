@@ -137,17 +137,14 @@ def wetness_index(moisture: float, capacity: float, soil_params: dict, phase=Non
     Frost: "frozen" — firm (no higher than "dry"); "thaw" and "frozen_am" —
     no lower than mud unless the ground is dry (estimate for midday)."""
     r = moisture / capacity if capacity else 0.0
-    if "mud_from_fc" not in soil_params:
-        idx = r                                     # legacy params without texture
-    else:
-        fc = soil_params["field_capacity_ratio"]
-        knots = [(0.0, 0.0), (0.4 * fc, 0.20), (soil_params["mud_from_fc"] * fc, 0.45),
-                 (fc + 0.4 * (1 - fc), 0.75), (1.0, 1.0)]
-        idx = 1.0
-        for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
-            if r <= x1:
-                idx = y0 + (y1 - y0) * (r - x0) / (x1 - x0) if x1 > x0 else y1
-                break
+    fc = soil_params["field_capacity_ratio"]
+    knots = [(0.0, 0.0), (0.4 * fc, 0.20), (soil_params["mud_from_fc"] * fc, 0.45),
+             (fc + 0.4 * (1 - fc), 0.75), (1.0, 1.0)]
+    idx = 1.0
+    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+        if r <= x1:
+            idx = y0 + (y1 - y0) * (r - x0) / (x1 - x0) if x1 > x0 else y1
+            break
     if phase == "frozen":
         idx = min(idx, 0.15)
     elif phase in ("thaw", "frozen_am") and idx >= 0.20:
@@ -203,7 +200,7 @@ def parse_gpx(gpx_file):
 
 
 def adaptive_sample_km(total_km: float) -> float:
-    """Fixed 0.2 km sampling step for maximum accuracy."""
+    """Checkpoint spacing, km: fixed 0.3 for any length (the argument is kept for callers)."""
     return 0.3
 
 
@@ -855,7 +852,7 @@ def _write_json(path: str, value) -> None:
             json.dump(value, f)
         os.replace(tmp, path)
     except OSError as e:
-        logger.warning("weather cache write failed: %s", e)
+        logger.warning("cache write failed: %s", e)
 
 
 def _om_batch(url: str, cells: list, params: dict) -> list:
@@ -1467,90 +1464,6 @@ out body geom;"""
     return surfaces, forest_flags, highways
 
 
-def fetch_forest_flags_batch(lat_lon_pairs: list) -> list:
-    """
-    Check for forest canopy (OSM natural=wood / landuse=forest)
-    at each route point. One batch query over the bbox of the whole route.
-
-    Returns a list of bool in the same order as the input points.
-    On an Overpass error returns all-False (no forest modifiers),
-    which does not break the simulation.
-    """
-    if not lat_lon_pairs:
-        return []
-
-    lats = [lat for lat, lon in lat_lon_pairs]
-    lons = [lon for lat, lon in lat_lon_pairs]
-    # bbox with a small margin to catch polygons on the edge
-    bbox = f"{min(lats)-0.01},{min(lons)-0.01},{max(lats)+0.01},{max(lons)+0.01}"
-
-    # We query:
-    # 1. Directly tagged ways (small shelterbelts, urban woods)
-    # 2. Relations — large forests (Russia, Scandinavia, Belarus)
-    #    → recursively expanded into member ways to get the geometry
-    query = f"""[out:json][timeout:90];
-(
-  relation[natural=wood]({bbox});
-  relation[landuse=forest]({bbox});
-)->.forest_rels;
-(
-  way[natural=wood]({bbox});
-  way[landuse=forest]({bbox});
-  way(r.forest_rels);
-);
-out body geom;"""
-
-    if not _overpass_wait_for_slot(timeout=90):
-        logger.warning("fetch_forest_flags_batch: no Overpass slot → all False")
-        return [False] * len(lat_lon_pairs)
-
-    elements = None
-    for attempt in range(5):
-        try:
-            resp = _overpass_post(query, timeout=90)
-        except Exception as e:
-            delay = min(5 * (attempt + 1), 30)
-            logger.warning("fetch_forest_flags_batch exception attempt %d: %s, retry in %ds",
-                           attempt + 1, e, delay)
-            time.sleep(delay)
-            continue
-
-        if resp.status_code == 429:
-            if not _overpass_wait_for_slot(timeout=90):
-                return [False] * len(lat_lon_pairs)
-            continue
-        if resp.status_code in (502, 503, 504):
-            delay = min(5 * (attempt + 1), 60)
-            logger.warning("fetch_forest_flags_batch HTTP %s, retry in %ds", resp.status_code, delay)
-            time.sleep(delay)
-            continue
-        if resp.status_code != 200:
-            logger.warning("fetch_forest_flags_batch HTTP %s → all False", resp.status_code)
-            return [False] * len(lat_lon_pairs)
-
-        elements = resp.parsed.get("elements", [])
-        break
-
-    if elements is None:
-        return [False] * len(lat_lon_pairs)
-
-    # Collect closed polygons from ways (at least 3 nodes)
-    polygons = [el["geometry"] for el in elements if len(el.get("geometry", [])) >= 3]
-    if not polygons:
-        logger.info("fetch_forest_flags_batch: no forest polygons in bbox")
-        return [False] * len(lat_lon_pairs)
-
-    flags = [
-        any(_point_in_polygon(lat, lon, poly) for poly in polygons)
-        for lat, lon in lat_lon_pairs
-    ]
-    logger.info(
-        "fetch_forest_flags_batch: %d polygons, %d/%d points in forest",
-        len(polygons), sum(flags), len(lat_lon_pairs),
-    )
-    return flags
-
-
 def compute_slopes_for_sampled(all_gpx_points: list, sampled_points: list) -> list:
     """
     Compute the slope angle (degrees) for each point in sampled_points
@@ -1744,15 +1657,7 @@ def _static_cache_get(kind: str, lat_lon_pairs: list, allow_stale: bool = False)
 
 
 def _static_cache_put(kind: str, lat_lon_pairs: list, value) -> None:
-    try:
-        os.makedirs(STATIC_CACHE_DIR, exist_ok=True)
-        path = _static_cache_path(kind, lat_lon_pairs)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(value, fh)
-        os.replace(tmp, path)
-    except OSError as e:
-        logger.warning("static cache write failed: %s", e)
+    _write_json(_static_cache_path(kind, lat_lon_pairs), value)   # unique tmp name per thread
 
 
 def fetch_surface_and_forest_batch(lat_lon_pairs: list):
@@ -1831,20 +1736,12 @@ def aggregate_status(results):
     return percentages
 
 
-def forecast_trail_drying(results, verbose=True):
-    """
-    Forecast when the trail will be dry.
-    Uses all non-paved points — the same as for the current status.
-    """
-    valid = [r for r in results if "moisture" in r]
-    if not valid:
+def forecast_trail_drying(results):
+    """Per-day forecast of the unpaved points (the same as for the current status):
+    {"daily_stats": [{date, avg_rain, dry/wet/mud/swamp_pct, ...}], "per_point": [...]}."""
+    forecast_points = [r for r in results if "moisture" in r]
+    if not forecast_points:
         return None
-
-    forecast_points = valid
-    
-    if verbose:
-        print(f"\n🔮 Прогноз высыхания по {len(forecast_points)} точкам...")
-    
     all_forecasts = []
 
     # Batch forecast request for all points — one API call instead of N
@@ -1854,14 +1751,11 @@ def forecast_trail_drying(results, verbose=True):
     except WeatherLimitError:
         raise
     except Exception as e:
-        if verbose:
-            print(f"   ⚠️ Ошибка батч-прогноза: {e}")
-        forecasts_data = [None] * len(forecast_points)
+        logger.warning("forecast batch failed: %r", e)
+        return None
 
-    for idx, (point, forecast) in enumerate(zip(forecast_points, forecasts_data)):
+    for point, forecast in zip(forecast_points, forecasts_data):
         if forecast is None:
-            if verbose:
-                print(f"   [{idx+1}/{len(forecast_points)}] км {point['distance_km']:.0f} ⚠️ нет данных")
             continue
         try:
             initial_state = {
@@ -1875,28 +1769,11 @@ def forecast_trail_drying(results, verbose=True):
             }
             # The same params as used for the current state —
             # otherwise the forecast "jumps" at the today → tomorrow boundary
-            soil_params = point.get("soil_params") or apply_surface_modifiers(
-                SOIL_PARAMS,
-                point.get("surface", "ground"),
-                is_forest=point.get("is_forest", False),
-                slope_deg=point.get("slope_deg", 0.0),
-                aspect_deg=point.get("aspect_deg"),
-                terrain_slope_deg=point.get("terrain_slope_deg"),
-                clay_pct=point.get("clay_pct"),
-            )
-            forecast_results = simulate_forecast(initial_state, forecast, soil_params)
-            all_forecasts.append({
-                "point": point,
-                "forecast": forecast_results,
-            })
+            forecast_results = simulate_forecast(initial_state, forecast, point["soil_params"])
+            all_forecasts.append({"point": point, "forecast": forecast_results})
+        except Exception:
+            logger.exception("forecast of the point at km %.1f failed", point["distance_km"])
 
-            if verbose:
-                print(f"   [{idx+1}/{len(forecast_points)}] км {point['distance_km']:.0f} ✓")
-
-        except Exception as e:
-            if verbose:
-                print(f"   [{idx+1}/{len(forecast_points)}] км {point['distance_km']:.0f} ⚠️ {e}")
-    
     if not all_forecasts:
         return None
     
@@ -1945,18 +1822,7 @@ def forecast_trail_drying(results, verbose=True):
             "swamp_pct": swamp_count / n * 100,
         })
     
-    # When 80% becomes "dry" or "wet" (rideable)
-    rideable_date = None
-    dry_date = None
-    
-    for ds in daily_stats:
-        if rideable_date is None and (ds["dry_pct"] + ds["wet_pct"]) >= 80:
-            rideable_date = ds["date"]
-        if dry_date is None and ds["dry_pct"] >= 80:
-            dry_date = ds["date"]
-    
     return {
-        "num_points": len(all_forecasts),
         "daily_stats": daily_stats,
         # Per-point state by day:
         # [(point_dict, {date: (status_key, wetness index %, frost phase)}), ...]
@@ -1967,8 +1833,6 @@ def forecast_trail_drying(results, verbose=True):
                           for d in f["forecast"]})
             for f in all_forecasts
         ],
-        "rideable_date": rideable_date,  # 80% dry+wet
-        "dry_date": dry_date,             # 80% dry
     }
 
 
