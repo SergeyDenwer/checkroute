@@ -3,7 +3,7 @@
 Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
   data/library.json         — [{id, name, komoot, added_at, last_aid, analyzed_at,
                                 archived, archived_at, kind, ride_start, ride_speed,
-                                komoot_speed}, ...]
+                                ride_stops [{km, min}], komoot_speed}, ...]
   data/routes/<id>.gpx      — the tracks themselves
 
 Routes are of two kinds (from the latest analysis): "gravel" and "paved" (under 5%

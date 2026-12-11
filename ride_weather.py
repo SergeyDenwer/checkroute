@@ -1,5 +1,5 @@
 """Weather along the ride: for each checkpoint, the hourly forecast at the time the rider
-gets there (start time + distance / average speed).
+gets there (start time + distance / average speed + the stops passed on the way).
 
 Temperature and wind are interpolated between hours; precipitation is the hourly sum of
 the hour the point falls into. Wind is split into components relative to the direction
@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SPEED_KMH = 18.0
 DEFAULT_START = "09:00"
+MAX_STOPS = 10
+MAX_STOP_MIN = 720
+
 # Precipitation that counts as "rain on the way", mm/h (the same as raining on the road)
 RAIN_MMH = RW.RAINING_MMH
 
@@ -119,12 +122,37 @@ def _weather(payload: dict):
     return index, W.recent_for_cells(cells), {}
 
 
-def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weather=None) -> dict:
+def normalize_stops(stops, length_km: float) -> list:
+    """Stops as [{"km", "min"}], sorted by km: inside the route, 1…MAX_STOP_MIN minutes,
+    at most MAX_STOPS. Raises ValueError on anything else."""
+    out = []
+    for s in stops or []:
+        km, mins = float(s["km"]), int(round(float(s["min"])))
+        if not 0 <= km <= length_km or not 1 <= mins <= MAX_STOP_MIN:
+            raise ValueError(s)
+        out.append({"km": round(km, 1), "min": mins})
+    if len(out) > MAX_STOPS:
+        raise ValueError("too many stops")
+    return sorted(out, key=lambda s: s["km"])
+
+
+def _stops_before(stops: list, km: float) -> float:
+    """Minutes spent at stops before reaching km (a point right at a stop is reached before it)."""
+    return sum(s["min"] for s in stops if s["km"] < km)
+
+
+def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weather=None,
+                  stops=None) -> dict:
     """Weather at each checkpoint at arrival time. date "YYYY-MM-DD", start "HH:MM"
-    (local time of the route), speed — average km/h. weather — _weather(payload), to reuse
-    across several dates."""
+    (local time of the route), speed — average km/h, stops — normalize_stops(). weather —
+    _weather(payload), to reuse across several dates."""
     points = payload["points"]
+    stops = stops or []
     t0 = datetime.fromisoformat(f"{date}T{start}")
+
+    def at(km):
+        return t0 + timedelta(hours=km / speed_kmh, minutes=_stops_before(stops, km))
+
     if weather:
         index, recent, road_cache = weather
     else:
@@ -135,7 +163,7 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
     out = []
     arrivals = []
     for p, ci, brg in zip(points, index, bearings):
-        t = t0 + timedelta(hours=p["km"] / speed_kmh)
+        t = at(p["km"])
         arrivals.append(t)
         w = _hourly_at(recent[ci]["hourly"], idx_maps[ci], t)
         row = {"km": p["km"], "t": t.strftime("%H:%M")}
@@ -171,9 +199,13 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
     summary = _summary(out, speed_kmh)
     for row in out:
         row.pop("_dry_at", None)          # internal: only for the summary
+    finish = t0 + timedelta(hours=payload["length_km"] / speed_kmh,
+                            minutes=sum(s["min"] for s in stops))
     return {"date": date, "start": start, "speed": speed_kmh,
-            "finish": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).strftime("%H:%M"),
-            "finish_next_day": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).date() > t0.date(),
+            "finish": finish.strftime("%H:%M"),
+            "finish_next_day": finish.date() > t0.date(),
+            "stops": [{**s, "t": at(s["km"]).strftime("%H:%M"),
+                       "t_out": (at(s["km"]) + timedelta(minutes=s["min"])).strftime("%H:%M")} for s in stops],
             "points": out, "summary": summary}
 
 
@@ -242,13 +274,13 @@ def _road_summary(rows: list, steps: list) -> dict:
 ROAD_DAY_LEVELS = (5, 25, 60)   # % of the distance: < 5 dry, < 25 wet in places, < 60 wet, else very wet
 
 
-def road_days(payload: dict, start: str, speed_kmh: float) -> list:
+def road_days(payload: dict, start: str, speed_kmh: float, stops=None) -> list:
     """Per forecast day of the analysis: {"date", "level" 0–3 or None beyond the forecast,
     "wet_pct", "ice"} for a ride at start / speed."""
     weather = _weather(payload)
     out = []
     for d in payload["days"]:
-        res = ride_forecast(payload, d["date"], start, speed_kmh, weather)
+        res = ride_forecast(payload, d["date"], start, speed_kmh, weather, stops)
         rows = res["points"]
         steps = [(rows[i + 1]["km"] - rows[i]["km"]) if i + 1 < len(rows) else 0 for i in range(len(rows))]
         known = [(r, s) for r, s in zip(rows, steps) if not r.get("beyond")]

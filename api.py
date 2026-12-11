@@ -115,7 +115,8 @@ def _road_days_worker():
         try:
             start, speed, _, _ = _ride_settings(route)
             payload = analysis_store.load(aid)
-            days = ride_weather.road_days(payload, start, float(speed)) if payload else None
+            days = (ride_weather.road_days(payload, start, float(speed), route.get("ride_stops"))
+                    if payload else None)
         except Exception as e:
             logger.warning("road days %s: %r", route.get("name"), e)
             days = None
@@ -135,7 +136,7 @@ def _road_days(route: dict):
     """The latest road day squares of a route (possibly a bit stale, None until the first
     computation); queues a recomputation when they are old or the route settings changed."""
     start, speed, _, _ = _ride_settings(route, fetch=False)
-    key = (route.get("last_aid"), start, float(speed))
+    key = (route.get("last_aid"), start, float(speed), repr(route.get("ride_stops")))
     with _road_days_lock:
         got = _road_days_cache.get(route["id"])
         if not got or got[0] != key or time.time() - got[1] > ROAD_DAYS_TTL_S:
@@ -147,7 +148,7 @@ def _road_days(route: dict):
 
 @app.get("/api/analyses/{aid}/ride")
 def get_ride(aid: str, date: str, start: str | None = None, speed: float | None = None,
-             rid: str | None = None, user: dict = Depends(require_user)):
+             stops: str | None = None, rid: str | None = None, user: dict = Depends(require_user)):
     """Weather at each checkpoint at the time the rider gets there.
     start / speed default to the saved route settings, then Komoot's planned speed,
     then 09:00 and 18 km/h. Not cached by the client: the forecast changes hourly."""
@@ -169,8 +170,17 @@ def get_ride(aid: str, date: str, start: str | None = None, speed: float | None 
         datetime.fromisoformat(date)
     except ValueError:
         raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+    # stops: "km:min,km:min" ("" — none); default — the saved ones
     try:
-        res = ride_weather.ride_forecast(payload, date, start, float(speed))
+        if stops is None:
+            stop_list = ride_weather.normalize_stops((route or {}).get("ride_stops"), payload["length_km"])
+        else:
+            stop_list = ride_weather.normalize_stops(
+                [dict(zip(("km", "min"), x.split(":"))) for x in stops.split(",") if x], payload["length_km"])
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=400, detail="Стоянки — км:минуты через запятую")
+    try:
+        res = ride_weather.ride_forecast(payload, date, start, float(speed), stops=stop_list)
     except pipeline.WeatherLimitError as e:
         raise HTTPException(status_code=503, detail=e.user_message())
     return {**res, "speed_source": source, "komoot_speed": k_speed}
@@ -337,6 +347,7 @@ class LibraryPatch(BaseModel):
     archived: bool | None = None
     ride_start: str | None = None      # "HH:MM"
     ride_speed: float | None = None    # km/h; explicit null → back to Komoot / default
+    ride_stops: list[dict] | None = None   # [{km, min}]; null or [] → no stops
 
 
 @app.patch("/api/library/{rid}")
@@ -365,6 +376,13 @@ def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_us
         if body.ride_speed is not None and not 3 <= body.ride_speed <= 60:
             raise HTTPException(status_code=400, detail="Скорость — от 3 до 60 км/ч")
         route_library.update(rid, ride_speed=body.ride_speed)
+    if "ride_stops" in body.model_fields_set:
+        try:
+            # the route's length is not stored: bound km by the longest sensible ride
+            stop_list = ride_weather.normalize_stops(body.ride_stops, 2000)
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(status_code=400, detail="Стоянки — до 10, от 1 минуты до 12 часов")
+        route_library.update(rid, ride_stops=stop_list)
     return route_library.get(rid)
 
 
