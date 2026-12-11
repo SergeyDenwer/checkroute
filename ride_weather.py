@@ -94,13 +94,19 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
     }
 
 
-def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float) -> dict:
+def _weather(payload: dict):
+    """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses)."""
+    cells, index = T._group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
+    return index, T._recent_for_cells(cells)
+
+
+def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weather=None) -> dict:
     """Weather at each checkpoint at arrival time. date "YYYY-MM-DD", start "HH:MM"
-    (local time of the route), speed — average km/h."""
+    (local time of the route), speed — average km/h. weather — _weather(payload), to reuse
+    across several dates."""
     points = payload["points"]
     t0 = datetime.fromisoformat(f"{date}T{start}")
-    cells, index = T._group_by_cell([(p["lat"], p["lon"]) for p in points])
-    recent = T._recent_for_cells(cells)
+    index, recent = weather or _weather(payload)
     idx_maps = [{t: k for k, t in enumerate(r["hourly"]["time"])} for r in recent]
     bearings = _travel_bearings(points)
 
@@ -213,3 +219,30 @@ def _road_summary(rows: list, steps: list) -> dict:
         "road_snow_pct": pct({"snow"}),
         "road_dry_t": max(dry_ts) if dry_ts else None,   # all of the wet part is dry by then
     }
+
+
+# Day squares of road routes: share of the ride on wet asphalt or in the rain
+ROAD_DAY_LEVELS = (5, 25, 60)   # % of the distance: < 5 dry, < 25 wet in places, < 60 wet, else very wet
+
+
+def road_days(payload: dict, start: str, speed_kmh: float) -> list:
+    """Per forecast day of the analysis: {"date", "level" 0–3 or None beyond the forecast,
+    "wet_pct", "ice"} for a ride at start / speed."""
+    weather = _weather(payload)
+    out = []
+    for d in payload["days"]:
+        res = ride_forecast(payload, d["date"], start, speed_kmh, weather)
+        rows = res["points"]
+        steps = [(rows[i + 1]["km"] - rows[i]["km"]) if i + 1 < len(rows) else 0 for i in range(len(rows))]
+        known = [(r, s) for r, s in zip(rows, steps) if not r.get("beyond")]
+        total = sum(s for _, s in known)
+        if not total:
+            out.append({"date": d["date"], "level": None})
+            continue
+        wet = sum(s for r, s in known
+                  if r.get("road") in RW.WET_CLASSES or (r.get("precip") or 0) >= RAIN_MMH)
+        pct = round(100 * wet / total)
+        level = sum(pct >= t for t in ROAD_DAY_LEVELS)
+        out.append({"date": d["date"], "level": level, "wet_pct": pct,
+                    "ice": any(r.get("road") == "ice" for r, _ in known)})
+    return out

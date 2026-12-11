@@ -136,6 +136,36 @@ def _komoot_speed(route: dict):
     return route.get("komoot_speed")
 
 
+def _ride_settings(route):
+    """Start, speed, speed source and Komoot speed of a saved route (or the defaults):
+    saved settings → Komoot's planned speed → 09:00 / 18 km/h."""
+    k_speed = _komoot_speed(route) if route else None
+    start = (route or {}).get("ride_start") or ride_weather.DEFAULT_START
+    if (route or {}).get("ride_speed"):
+        return start, route["ride_speed"], "user", k_speed
+    if k_speed:
+        return start, k_speed, "komoot", k_speed
+    return start, ride_weather.DEFAULT_SPEED_KMH, "default", k_speed
+
+
+# Road day squares: (aid, start, speed, half-hour) → days; the forecast cache lives an hour
+_road_days_cache: dict = {}
+
+
+def _road_days(route: dict, payload: dict):
+    start, speed, _, _ = _ride_settings(route)
+    key = (route.get("last_aid"), start, float(speed), int(time.time() // 1800))
+    if key not in _road_days_cache:
+        if len(_road_days_cache) > 200:
+            _road_days_cache.clear()
+        try:
+            _road_days_cache[key] = ride_weather.road_days(payload, start, float(speed))
+        except Exception as e:      # the list must load even if the weather doesn't
+            logger.warning("road days %s: %r", route.get("name"), e)
+            return None
+    return _road_days_cache[key]
+
+
 @app.get("/api/analyses/{aid}/ride")
 def get_ride(aid: str, date: str, start: str | None = None, speed: float | None = None,
              rid: str | None = None, user: dict = Depends(require_user)):
@@ -146,18 +176,14 @@ def get_ride(aid: str, date: str, start: str | None = None, speed: float | None 
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     route = route_library.get(rid) if rid else None
-    k_speed = _komoot_speed(route) if route else None
-    start = start or (route or {}).get("ride_start") or ride_weather.DEFAULT_START
+    r_start, r_speed, source, k_speed = _ride_settings(route)
+    start = start or r_start
     if not _HHMM.match(start):
         raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
-    source = "param"
     if speed is None:
-        if (route or {}).get("ride_speed"):
-            speed, source = route["ride_speed"], "user"
-        elif k_speed:
-            speed, source = k_speed, "komoot"
-        else:
-            speed, source = ride_weather.DEFAULT_SPEED_KMH, "default"
+        speed = r_speed
+    else:
+        source = "param"
     if not 3 <= speed <= 60:
         raise HTTPException(status_code=400, detail="Скорость — от 3 до 60 км/ч")
     try:
@@ -316,6 +342,8 @@ def library(user: dict = Depends(require_user)):
             "kind": route_library.kind_of(r),
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in p["days"]] if p else [],
+            # road routes: share of the ride on wet asphalt / in the rain per day
+            "road_days": _road_days(r, p) if p and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
         })
     return {"items": items, "active": route_library.active_count(routes),
             "active_by_kind": {k: route_library.active_count(routes, k) for k in route_library.KINDS},
