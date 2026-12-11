@@ -6,8 +6,9 @@ the hour the point falls into. Wind is split into components relative to the dir
 of travel: head (positive — headwind, negative — tailwind) and side (positive — from the
 right, negative — from the left).
 
-Weather comes from the per-cell cache shared with the moisture model
-(weather.recent_for_cells), so a repeated call costs no Open-Meteo requests.
+Weather comes from the per-cell files saved by the route's latest analysis
+(weather.recent_for_cells), whatever their age: nothing here goes to Open-Meteo, except
+for cells that were never fetched.
 """
 
 import logging
@@ -119,7 +120,7 @@ def _weather(payload: dict):
     """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses,
     road wetness cache shared across dates)."""
     cells, index = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
-    return index, W.recent_for_cells(cells), {}
+    return index, W.recent_for_cells(cells, max_age_s=None), {}
 
 
 def normalize_stops(stops, length_km: float) -> list:

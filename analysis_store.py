@@ -124,6 +124,29 @@ def route_kind(payload: dict) -> str:
     return "paved" if share is not None and share < GROUND_MIN_SHARE else "gravel"
 
 
+# Age of a route's data (its latest analysis — and the weather fetched with it), hours:
+# up to the first bound "fresh", up to the second "aging" (show the age), then "stale".
+# Road wetness depends on the hour of the rain, so it ages faster than the mud.
+AGE_HOURS = {"paved": (3, 12), "gravel": (6, 24)}
+
+
+def age_level(computed_at: Optional[str], kind: str) -> str:
+    """"fresh" / "aging" / "stale" for an analysis made at computed_at (ISO, server time)."""
+    if not computed_at:
+        return "stale"
+    hours = (datetime.now() - datetime.fromisoformat(computed_at).replace(tzinfo=None)).total_seconds() / 3600
+    fresh, aging = AGE_HOURS.get(kind, AGE_HOURS["gravel"])
+    return "fresh" if hours < fresh else "aging" if hours < aging else "stale"
+
+
+def current_days(days: list) -> list:
+    """Days from today on: after midnight the analysis' first day is in the past. If all of
+    them are (a very old analysis), the last one stays so that the route still opens."""
+    today = datetime.now().date().isoformat()
+    left = [d for d in days if d["date"] >= today]
+    return left or days[-1:]
+
+
 def save(payload: dict) -> str:
     aid = uuid.uuid4().hex[:12]
     payload = {"id": aid, **payload}

@@ -16,8 +16,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import threading
-import time
 
 from datetime import datetime
 
@@ -33,6 +31,7 @@ import pipeline
 import push
 import ride_weather
 import route_library
+import route_ride
 import sessions
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -64,86 +63,14 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
     payload = analysis_store.load(aid)
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
-    return JSONResponse(payload, headers={"Cache-Control": "private, max-age=3600"})
+    # days from today on; age — how old the analysis and its weather are
+    out = {**payload, "days": analysis_store.current_days(payload["days"]),
+           "created_at": _aware(payload.get("created_at")),
+           "age": analysis_store.age_level(payload.get("created_at"), analysis_store.route_kind(payload))}
+    return JSONResponse(out, headers={"Cache-Control": "private, max-age=600"})
 
 
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-
-
-def _komoot_speed(route: dict, fetch: bool = True):
-    """Planned Komoot speed of a saved route, fetched once and cached in the library.
-    fetch=False — only the cached value (for /api/library: no network inside the list)."""
-    if not route.get("komoot"):
-        return None
-    if "komoot_speed" not in route and fetch:
-        route = route_library.update(route["id"], komoot_speed=komoot.fetch_speed(route["komoot"])) or route
-    return route.get("komoot_speed")
-
-
-def _ride_settings(route, fetch: bool = True):
-    """Start, speed, speed source and Komoot speed of a saved route (or the defaults):
-    saved settings → Komoot's planned speed → 09:00 / 18 km/h."""
-    k_speed = _komoot_speed(route, fetch) if route else None
-    start = (route or {}).get("ride_start") or ride_weather.DEFAULT_START
-    if (route or {}).get("ride_speed"):
-        return start, route["ride_speed"], "user", k_speed
-    if k_speed:
-        return start, k_speed, "komoot", k_speed
-    return start, ride_weather.DEFAULT_SPEED_KMH, "default", k_speed
-
-
-# Road day squares. Computed by one background thread, one route at a time: computing them
-# inside /api/library ran 7 routes per request, several requests in parallel, and got the
-# API OOM-killed on the 1 GB droplet. The list only reads what is ready.
-ROAD_DAYS_TTL_S = 1800
-_road_days_cache: dict = {}        # route id → (key, computed at, days)
-_road_days_queue: dict = {}        # route id → (key, route, aid) waiting to be computed
-_road_days_lock = threading.Lock()
-_road_days_wake = threading.Event()
-
-
-def _road_days_worker():
-    while True:
-        _road_days_wake.wait()
-        with _road_days_lock:
-            if not _road_days_queue:
-                _road_days_wake.clear()
-                continue
-            rid, (key, route, aid) = next(iter(_road_days_queue.items()))
-            del _road_days_queue[rid]
-        # the whole body under try: an exception must not kill the only worker thread
-        try:
-            start, speed, _, _ = _ride_settings(route)
-            payload = analysis_store.load(aid)
-            days = (ride_weather.road_days(payload, start, float(speed), route.get("ride_stops"))
-                    if payload else None)
-        except Exception as e:
-            logger.warning("road days %s: %r", route.get("name"), e)
-            days = None
-        with _road_days_lock:
-            if days is None and rid in _road_days_cache:
-                # keep the last good squares; retry after the TTL
-                old_key, _, old_days = _road_days_cache[rid]
-                _road_days_cache[rid] = (old_key, time.time(), old_days)
-            else:
-                _road_days_cache[rid] = (key, time.time(), days)
-
-
-threading.Thread(target=_road_days_worker, name="road-days", daemon=True).start()
-
-
-def _road_days(route: dict):
-    """The latest road day squares of a route (possibly a bit stale, None until the first
-    computation); queues a recomputation when they are old or the route settings changed."""
-    start, speed, _, _ = _ride_settings(route, fetch=False)
-    key = (route.get("last_aid"), start, float(speed), repr(route.get("ride_stops")))
-    with _road_days_lock:
-        got = _road_days_cache.get(route["id"])
-        if not got or got[0] != key or time.time() - got[1] > ROAD_DAYS_TTL_S:
-            _road_days_queue[route["id"]] = (key, dict(route), route.get("last_aid"))
-            _road_days_wake.set()
-        # days of another analysis / other settings are still better than nothing for a while
-        return got[2] if got else None
 
 
 @app.get("/api/analyses/{aid}/ride")
@@ -156,7 +83,7 @@ def get_ride(aid: str, date: str, start: str | None = None, speed: float | None 
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     route = route_library.get(rid) if rid else None
-    r_start, r_speed, source, k_speed = _ride_settings(route)
+    r_start, r_speed, source, k_speed = route_ride.ride_settings(route)
     start = start or r_start
     if not _HHMM.match(start):
         raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
@@ -296,6 +223,7 @@ def _aware(ts: str | None) -> str | None:
 def library(user: dict = Depends(require_user)):
     """"My routes" with per-day verdicts from the latest analysis, plus the active limit."""
     items = []
+    today = datetime.now().date().isoformat()
     routes = route_library.list_routes()
     for r in routes:
         p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
@@ -305,16 +233,18 @@ def library(user: dict = Depends(require_user)):
             "komoot": r.get("komoot", ""),
             "aid": r.get("last_aid") if p else None,
             "analyzed_at": _aware(r.get("analyzed_at")) if p else None,
-            "fresh": bool(p) and pipeline.is_fresh(r, payload=p),
+            "age": analysis_store.age_level(r.get("analyzed_at"), route_library.kind_of(r)) if p else None,
             "archived": bool(r.get("archived")),
             "archived_at": _aware(r.get("archived_at")),
             "length_km": p.get("length_km") if p else None,
             "ground_share": analysis_store.ground_share(p) if p else None,
             "kind": route_library.kind_of(r),
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
-                     for d in p["days"]] if p else [],
-            # road routes: share of the ride on wet asphalt / in the rain per day
-            "road_days": _road_days(r) if p and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
+                     for d in analysis_store.current_days(p["days"])] if p else [],
+            # road routes: share of the ride on wet asphalt / in the rain per day (stored:
+            # computed when the route is analysed and when its ride settings change)
+            "road_days": [d for d in r["road_days"] if d["date"] >= today]
+                         if p and r.get("road_days") and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
         })
     return {"items": items, "active": route_library.active_count(routes),
             "active_by_kind": {k: route_library.active_count(routes, k) for k in route_library.KINDS},
@@ -383,6 +313,8 @@ def library_update(rid: str, body: LibraryPatch, user: dict = Depends(require_us
         except (ValueError, KeyError, TypeError):
             raise HTTPException(status_code=400, detail="Стоянки — до 10, от 1 минуты до 12 часов")
         route_library.update(rid, ride_stops=stop_list)
+    if body.model_fields_set & {"ride_start", "ride_speed", "ride_stops"}:
+        route_ride.update_road_days(rid)       # a few seconds, from the saved weather
     return route_library.get(rid)
 
 

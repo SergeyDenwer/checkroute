@@ -47,20 +47,17 @@ def group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
 #              each day only the missing days are fetched (archive API).
 #   recent   — the last RECENT_DAYS, today and FORECAST_DAYS ahead, daily and hourly,
 #              in one forecast-API request (past_days/forecast_days).
-#              Recent days are still revised by Open-Meteo and the forecast changes,
-#              so this part is refetched after RECENT_TTL_S.
+#              Recent days are still revised by Open-Meteo and the forecast changes.
+#              It is fetched only by a route analysis (an explicit refresh), and reused
+#              for RECENT_TTL_S so that "refresh all" fetches shared cells once. Everything
+#              computed later from a route (ride weather, road day squares) reads the files
+#              as they are, of any age: the route's "analysed at" is the weather's age.
 #
 # Open-Meteo counts every location (and every ~2 weeks of data) as a call; before this,
 # each refresh refetched 45 days of history — ~5 calls per cell, now ~1.
 RECENT_DAYS = 7
-
-
 FORECAST_DAYS = 7
-
-
-RECENT_TTL_S = int(os.getenv("WEATHER_RECENT_TTL_MIN", "60")) * 60
-
-
+RECENT_TTL_S = int(os.getenv("WEATHER_RECENT_TTL_MIN", "15")) * 60
 RECENT_STALE_S = 6 * 3600       # an older file is still used when Open-Meteo fails
 
 
@@ -139,13 +136,13 @@ _recent_memo_lock = threading.Lock()
 _recent_fetch_lock = threading.Lock()
 
 
-def _recent_read(path: str, max_age_s: float):
-    """Cached file if younger than max_age_s (None otherwise), through the memo."""
+def _recent_read(path: str, max_age_s):
+    """Cached file if younger than max_age_s (any age if None; None otherwise), through the memo."""
     try:
         mtime = os.path.getmtime(path)
     except OSError:
         return None
-    if time.time() - mtime >= max_age_s:
+    if max_age_s is not None and time.time() - mtime >= max_age_s:
         return None
     with _recent_memo_lock:
         hit = _recent_memo.get(path)
@@ -161,19 +158,20 @@ def _recent_read(path: str, max_age_s: float):
     return data
 
 
-def recent_for_cells(cells: list) -> list:
-    """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S. When Open-Meteo
-    fails, falls back to an older cached file (up to RECENT_STALE_S) rather than failing."""
+def recent_for_cells(cells: list, max_age_s=RECENT_TTL_S) -> list:
+    """Recent days + forecast + next hours per cell. Files younger than max_age_s are reused
+    (max_age_s None — any cached file; only cells never fetched go to Open-Meteo). When
+    Open-Meteo fails, falls back to an older cached file (up to RECENT_STALE_S)."""
     # version in the name: v2 wind in m/s, v3 full hourly forecast, v4 apparent temperature,
     # v5 cloud cover and precipitation probability, v6 radiation / dew point / snow depth
     paths = [os.path.join(WEATHER_DIR, f"recent6_{_cell_key(lat, lon)}.json") for lat, lon in cells]
-    out = [_recent_read(p, RECENT_TTL_S) for p in paths]
+    out = [_recent_read(p, max_age_s) for p in paths]
     missing = [i for i, d in enumerate(out) if d is None]
     if missing:
         with _recent_fetch_lock:
             # another thread may have fetched them while we waited
             for i in missing:
-                out[i] = _recent_read(paths[i], RECENT_TTL_S)
+                out[i] = _recent_read(paths[i], max_age_s)
             missing = [i for i, d in enumerate(out) if d is None]
             if missing:
                 try:

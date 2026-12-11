@@ -25,13 +25,14 @@ from osm import PAVED_SURFACES, fetch_surface_and_forest_batch
 from second_opinion import fetch_soil_reference_for, om_relative, our_relative, soil_second_opinion
 from soilgrids import fetch_clay_batch
 from terrain import fetch_terrain_batch
+import weather as W
 from weather import HISTORY_DAYS, check_current_rain_batch, fetch_weather_data_batch
 
 
 logger = logging.getLogger("checkroute.pipeline")
 
-# An analysis of a route from "my routes" newer than this is considered valid
-REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "120"))
+# "Refresh all" skips routes analysed less than this ago (a forced refresh of one route doesn't)
+REUSE_MIN = int(os.getenv("BATCH_REUSE_MIN", "30"))
 
 # Precipitation threshold for the RAIN (ДОЖДЬ) status in the forecast (mm, mean over route points)
 RAIN_DAY_MM = float(os.getenv("RAIN_DAY_MM", "3"))
@@ -355,6 +356,17 @@ async def analyze_library_route(route: dict, progress=None) -> str:
     card, err = await _analyze_gpx(route_library.gpx_path(route["id"]), progress or _no_progress, route["name"])
     if err or card is None or card.map_data is None:
         raise RuntimeError(err or "нет данных")
-    aid = analysis_store.save(analysis_store.build_payload(route["name"], card))
+    aid = save_analysis(route["name"], card)[1]
     route_library.set_analysis(route["id"], aid)
     return aid
+
+
+def save_analysis(name: str, card) -> tuple:
+    """Build and save the payload of a computed route; returns (payload, aid).
+    The model fetched weather only for unpaved points: the weather of the whole route (for
+    the ride weather and the road squares) is fetched here, with the analysis — later
+    reads use these files whatever their age."""
+    payload = analysis_store.build_payload(name, card)
+    cells, _ = W.group_by_cell([(p["lat"], p["lon"]) for p in payload["points"]])
+    W.recent_for_cells(cells)
+    return payload, analysis_store.save(payload)

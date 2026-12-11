@@ -22,6 +22,7 @@ import komoot as komoot_api
 import pipeline
 import push
 import route_library
+import route_ride
 from net import WeatherLimitError
 
 logger = logging.getLogger("checkroute.jobs")
@@ -106,8 +107,7 @@ def _run_analysis(job, gpx_path, name, save, komoot):
             _update(job, error=err or "Не удалось посчитать маршрут")
             _finish(job, f"❌ {name}", job["error"], ok=False)
             return
-        payload = analysis_store.build_payload(name, card)
-        aid = analysis_store.save(payload)
+        payload, aid = pipeline.save_analysis(name, card)
         route_library.keep_upload(aid, gpx_path)
         route_id = None
         if save:
@@ -116,6 +116,7 @@ def _run_analysis(job, gpx_path, name, save, komoot):
                 # here, in the background — not later inside a list request
                 item = route_library.update(item["id"], komoot_speed=komoot_api.fetch_speed(komoot)) or item
             route_library.set_analysis(item["id"], aid)
+            route_ride.update_road_days(item["id"])
             route_id = item["id"]
             _update(job, archived=bool(item.get("archived")))
         _update(job, aid=aid, route_id=route_id, stage="Готово")
@@ -188,6 +189,7 @@ async def _refresh_routes(job, routes):
                 return
             try:
                 await pipeline.analyze_library_route(route)
+                await asyncio.to_thread(route_ride.update_road_days, route["id"])
             except WeatherLimitError as e:
                 _update(job, error=e.user_message())
                 return
