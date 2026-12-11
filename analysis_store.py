@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, List, Optional, Set
 
 from route_result import RouteMapData, bad_stretches, nearest_point_index, stretch_trend
@@ -93,6 +93,7 @@ def build_payload(route_name: str, card_data) -> dict:
         "second_opinion": md.second_opinion,
         "rain_now": md.rain_now,
         "snow_now": md.snow_now,
+        "utc_offset_s": md.utc_offset_s,
         "length_km": card_data.length_km,
         "step_km": md.step_km,
         "track": track,
@@ -139,10 +140,18 @@ def age_level(computed_at: Optional[str], kind: str) -> str:
     return "fresh" if hours < fresh else "aging" if hours < aging else "stale"
 
 
-def current_days(days: list) -> list:
-    """Days from today on: after midnight the analysis' first day is in the past. If all of
-    them are (a very old analysis), the last one stays so that the route still opens."""
-    today = datetime.now().date().isoformat()
+def local_today(utc_offset_s: Optional[int]) -> date:
+    """Today at the route (offset from its analysis); the server's date if unknown (old analyses)."""
+    if utc_offset_s is None:
+        return datetime.now().date()
+    return (datetime.now(timezone.utc) + timedelta(seconds=utc_offset_s)).date()
+
+
+def current_days(payload: dict) -> list:
+    """Days from the route's today on: after midnight there the analysis' first day is in the
+    past. If all of them are (a very old analysis), the last one stays so the route still opens."""
+    today = local_today(payload.get("utc_offset_s")).isoformat()
+    days = payload["days"]
     left = [d for d in days if d["date"] >= today]
     return left or days[-1:]
 

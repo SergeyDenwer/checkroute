@@ -51,7 +51,9 @@ fetches the weather of the whole route; the ride weather and the road day square
 computed from those saved files, whatever their age. The squares are stored in the
 library, recomputed when the route is analysed or its ride settings change. A route's
 `age` says how old its data is: fresh / aging / stale after 3 / 12 h for paved routes,
-6 / 24 h for gravel; past days are dropped from the analysis and the list after midnight.
+6 / 24 h for gravel; past days are dropped from the analysis and the list after midnight at the route
+(its UTC offset comes from Open-Meteo and is saved with the analysis; dates are the
+route's local dates, not the server's).
 
 ## API
 

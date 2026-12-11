@@ -265,7 +265,9 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     second_opinion = soil_second_opinion(results, soil_ref) if soil_ref else None
     if second_opinion:
         logger.info("second opinion: %s", second_opinion)
-    today = datetime.now().date()
+    # "today" is the route's local date (the weather is in its local time), not the server's
+    utc_offset_s = await asyncio.to_thread(W.utc_offset_at, *lat_lon_pairs[0])
+    today = analysis_store.local_today(utc_offset_s)
     phase_today = [None] * len(point_status)
     for r in results:
         phase_today[r["idx"]] = r.get("phase")
@@ -316,6 +318,7 @@ async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
             second_opinion=second_opinion,
             rain_now=rain_now,
             snow_now=snow_now and not rain_now,
+            utc_offset_s=utc_offset_s,
         ),
     )
 
@@ -346,7 +349,7 @@ def is_fresh(route: dict, max_min: int = REUSE_MIN, payload: dict = None) -> boo
     if age.total_seconds() > max_min * 60:
         return False
     p = payload if payload is not None else analysis_store.load(route["last_aid"])
-    return (bool(p) and p["days"][0]["date"] == datetime.now().date().isoformat()
+    return (bool(p) and p["days"][0]["date"] == analysis_store.local_today(p.get("utc_offset_s")).isoformat()
             and p.get("version", 1) >= analysis_store.PAYLOAD_VERSION)
 
 

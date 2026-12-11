@@ -64,7 +64,7 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     # days from today on; age — how old the analysis and its weather are
-    out = {**payload, "days": analysis_store.current_days(payload["days"]),
+    out = {**payload, "days": analysis_store.current_days(payload),
            "created_at": _aware(payload.get("created_at")),
            "age": analysis_store.age_level(payload.get("created_at"), analysis_store.route_kind(payload))}
     return JSONResponse(out, headers={"Cache-Control": "private, max-age=600"})
@@ -223,7 +223,6 @@ def _aware(ts: str | None) -> str | None:
 def library(user: dict = Depends(require_user)):
     """"My routes" with per-day verdicts from the latest analysis, plus the active limit."""
     items = []
-    today = datetime.now().date().isoformat()
     routes = route_library.list_routes()
     for r in routes:
         p = analysis_store.load(r["last_aid"]) if r.get("last_aid") else None
@@ -240,10 +239,11 @@ def library(user: dict = Depends(require_user)):
             "ground_share": analysis_store.ground_share(p) if p else None,
             "kind": route_library.kind_of(r),
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
-                     for d in analysis_store.current_days(p["days"])] if p else [],
+                     for d in analysis_store.current_days(p)] if p else [],
             # road routes: share of the ride on wet asphalt / in the rain per day (stored:
             # computed when the route is analysed and when its ride settings change)
-            "road_days": [d for d in r["road_days"] if d["date"] >= today]
+            "road_days": [d for d in r["road_days"]
+                          if d["date"] >= analysis_store.local_today(p.get("utc_offset_s")).isoformat()]
                          if p and r.get("road_days") and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
         })
     return {"items": items, "active": route_library.active_count(routes),

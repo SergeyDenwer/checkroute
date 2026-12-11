@@ -230,6 +230,12 @@ def _history_for_cells(cells: list, need: list) -> list:
     return hist
 
 
+def utc_offset_at(lat: float, lon: float) -> int:
+    """UTC offset of the local time at a point, seconds (from its Open-Meteo cell)."""
+    cells, _ = group_by_cell([(lat, lon)])
+    return recent_for_cells(cells)[0].get("utc_offset_seconds", 0)
+
+
 def cell_today(recent: dict) -> str:
     """Local "today" of a cell: the first day after the RECENT_DAYS past days."""
     return recent["daily"]["time"][RECENT_DAYS]

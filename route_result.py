@@ -58,6 +58,7 @@ class RouteMapData:
     second_opinion: Optional[dict] = None                  # cross-check against Open-Meteo (for today)
     rain_now: bool = False                                 # rain at the time of analysis
     snow_now: bool = False                                 # snow (without rain) at the time of analysis
+    utc_offset_s: Optional[int] = None                     # local time of the route (from Open-Meteo)
 
     def for_day(self, day: "MapDay") -> "RouteMapData":
         """Same track and points, but with statuses for the selected day."""
