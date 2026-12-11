@@ -3,7 +3,8 @@
 Stored in DATA_DIR (default: data/ next to the code — not a cache, do not delete):
   data/library.json         — [{id, name, komoot, added_at, last_aid, analyzed_at,
                                 archived, archived_at, kind, ride_start, ride_speed,
-                                ride_stops [{km, min}], komoot_speed}, ...]
+                                ride_stops [{km, min}], komoot_speed, strava, strava_speed,
+                                road_days}, ...]
   data/routes/<id>.gpx      — the tracks themselves
 
 Routes are of two kinds (from the latest analysis): "gravel" and "paved" (under 5%
@@ -111,13 +112,14 @@ def gpx_path(rid: str) -> str:
     return os.path.join(GPX_DIR, f"{rid}.gpx")
 
 
-def add(name: str, src_gpx: str, komoot: str = "", kind: str = "gravel") -> dict:
-    """Add a route (a copy of the GPX). If the same Komoot tour is already saved, update its
-    track instead of creating a duplicate (names are not unique: two tours may share one).
+def add(name: str, src_gpx: str, komoot: str = "", kind: str = "gravel", strava: str = "") -> dict:
+    """Add a route (a copy of the GPX). If the same Komoot tour / Strava route is already
+    saved, update its track instead of creating a duplicate (names are not unique).
     A new route goes to the archive when the active list of its kind is full. Returns the entry."""
     with _locked():
         items = _load()
-        same = next((r for r in items if komoot and r.get("komoot") == komoot), None)
+        same = next((r for r in items if (komoot and r.get("komoot") == komoot)
+                     or (strava and r.get("strava") == strava)), None)
         if same is not None:
             shutil.copyfile(src_gpx, os.path.join(GPX_DIR, f"{same['id']}.gpx"))
             same.pop("komoot_speed", None)     # the tour may have changed
@@ -128,6 +130,7 @@ def add(name: str, src_gpx: str, komoot: str = "", kind: str = "gravel") -> dict
         now = datetime.now().isoformat(timespec="seconds")
         full = active_count(items, kind) >= MAX_ACTIVE
         item = {"id": rid, "name": name, "komoot": komoot, "added_at": now, "kind": kind,
+                **({"strava": strava} if strava else {}),
                 "last_aid": None, "analyzed_at": None,
                 "archived": full, "archived_at": now if full else None}
         items.append(item)

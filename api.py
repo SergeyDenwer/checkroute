@@ -21,7 +21,7 @@ from datetime import datetime
 
 import requests
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 import analysis_store
@@ -32,6 +32,7 @@ import push
 import ride_weather
 import route_library
 import route_ride
+import strava
 import sessions
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -83,7 +84,7 @@ def get_ride(aid: str, date: str, start: str | None = None, speed: float | None 
     if payload is None:
         raise HTTPException(status_code=404, detail="Анализ не найден")
     route = route_library.get(rid) if rid else None
-    r_start, r_speed, source, k_speed = route_ride.ride_settings(route)
+    r_start, r_speed, source, (plan_speed, plan_source) = route_ride.ride_settings(route)
     start = start or r_start
     if not _HHMM.match(start):
         raise HTTPException(status_code=400, detail="Время старта — ЧЧ:ММ")
@@ -110,7 +111,8 @@ def get_ride(aid: str, date: str, start: str | None = None, speed: float | None 
         res = ride_weather.ride_forecast(payload, date, start, float(speed), stops=stop_list)
     except pipeline.WeatherLimitError as e:
         raise HTTPException(status_code=503, detail=e.user_message())
-    return {**res, "speed_source": source, "komoot_speed": k_speed}
+    # komoot_speed: the source's planned speed (Komoot or Strava, see plan_source)
+    return {**res, "speed_source": source, "komoot_speed": plan_speed, "plan_source": plan_source}
 
 
 # ── Login ─────────────────────────────────────────────────────────────────────
@@ -204,6 +206,77 @@ def analyze_komoot(body: KomootImport, user: dict = Depends(require_user)):
     return jobs.public(job)
 
 
+# ── Strava ────────────────────────────────────────────────────────────────────
+
+def _strava(fn, *args):
+    try:
+        return fn(*args)
+    except strava.StravaError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except requests.RequestException:
+        raise HTTPException(status_code=502, detail="Strava не отвечает, попробуй позже")
+
+
+@app.get("/api/strava")
+def strava_status(user: dict = Depends(require_user)):
+    return strava.status(user["key"])
+
+
+@app.post("/api/strava/connect")
+def strava_connect(user: dict = Depends(require_user)):
+    """Authorize URL for the app's auth session (one-time state tied to this user)."""
+    return {"url": _strava(strava.authorize_url, user["key"])}
+
+
+@app.get("/api/strava/callback")
+def strava_callback(state: str = "", code: str = "", scope: str = "", error: str = ""):
+    """Strava redirects the browser here; back to the app with the outcome. No auth header:
+    the one-time state identifies the user."""
+    from urllib.parse import quote
+    if error or not code:
+        msg = "Вход в Strava отменён" if error == "access_denied" else "Strava не вернула код входа"
+    else:
+        try:
+            strava.complete(state, code, scope)
+            return RedirectResponse(f"{strava.APP_RETURN}?ok=1", status_code=302)
+        except strava.StravaError as e:
+            msg = str(e)
+        except requests.RequestException:
+            msg = "Strava не отвечает, попробуй позже"
+    return RedirectResponse(f"{strava.APP_RETURN}?error={quote(msg)}", status_code=302)
+
+
+@app.delete("/api/strava")
+def strava_disconnect(user: dict = Depends(require_user)):
+    strava.disconnect(user["key"])
+    return {"ok": True}
+
+
+@app.get("/api/strava/routes")
+def strava_routes(user: dict = Depends(require_user)):
+    """The user's bike routes in Strava (one request per 50 routes)."""
+    return {"items": _strava(strava.routes, user["key"])}
+
+
+class StravaImport(BaseModel):
+    route_id: str
+    save: bool = True
+
+
+@app.post("/api/analyze/strava")
+def analyze_strava(body: StravaImport, user: dict = Depends(require_user)):
+    """Strava route → background analysis job (see /api/jobs/{id})."""
+    path = jobs.temp_gpx_path()
+    try:
+        meta = _strava(strava.route_gpx, user["key"], body.route_id, path)
+    except HTTPException:
+        os.unlink(path)
+        raise
+    job = jobs.submit_analysis(user["key"], path, meta["name"].strip()[:120], save=body.save,
+                               strava=meta["url"], strava_speed=meta["speed"])
+    return jobs.public(job)
+
+
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str, user: dict = Depends(require_user)):
     job = jobs.get(job_id)
@@ -230,6 +303,7 @@ def library(user: dict = Depends(require_user)):
             "id": r["id"],
             "name": r["name"],
             "komoot": r.get("komoot", ""),
+            "strava": r.get("strava", ""),
             "aid": r.get("last_aid") if p else None,
             "analyzed_at": _aware(r.get("analyzed_at")) if p else None,
             "age": analysis_store.age_level(r.get("analyzed_at"), route_library.kind_of(r)) if p else None,

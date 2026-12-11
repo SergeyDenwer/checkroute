@@ -29,16 +29,28 @@ def komoot_speed(route: dict, fetch: bool = True):
     return route.get("komoot_speed")
 
 
+def planned_speed(route, fetch: bool = True):
+    """(speed, "komoot" / "strava") planned by the route's source, or (None, None)."""
+    if not route:
+        return None, None
+    if route.get("komoot"):
+        return komoot_speed(route, fetch), "komoot"
+    if route.get("strava_speed"):
+        return route["strava_speed"], "strava"
+    return None, None
+
+
 def ride_settings(route, fetch: bool = True):
-    """Start, speed, speed source and Komoot speed of a saved route (or the defaults):
-    saved settings → Komoot's planned speed → 09:00 / 18 km/h."""
-    k_speed = komoot_speed(route, fetch) if route else None
+    """Start, speed, speed source and the planned speed of a saved route (or the defaults):
+    saved settings → Komoot's / Strava's planned speed → 09:00 / 18 km/h. The planned speed
+    is (speed, source)."""
+    plan = planned_speed(route, fetch)
     start = (route or {}).get("ride_start") or ride_weather.DEFAULT_START
     if (route or {}).get("ride_speed"):
-        return start, route["ride_speed"], "user", k_speed
-    if k_speed:
-        return start, k_speed, "komoot", k_speed
-    return start, ride_weather.DEFAULT_SPEED_KMH, "default", k_speed
+        return start, route["ride_speed"], "user", plan
+    if plan[0]:
+        return start, plan[0], plan[1], plan
+    return start, ride_weather.DEFAULT_SPEED_KMH, "default", plan
 
 
 def update_road_days(rid: str) -> None:

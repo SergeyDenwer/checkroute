@@ -92,14 +92,15 @@ def _progress_cb(job: dict, lo: float = 0.0, hi: float = 1.0):
 
 # ── Single GPX analysis ────────────────────────────────────────────────────────
 
-def submit_analysis(user: str, gpx_path: str, name: str, save: bool, komoot: str = "") -> dict:
+def submit_analysis(user: str, gpx_path: str, name: str, save: bool, komoot: str = "",
+                    strava: str = "", strava_speed=None) -> dict:
     """gpx_path is a temporary file; the job takes ownership of it (deletes it after the computation)."""
     job = _new("analyze", user, name)
-    _pool.submit(_run_analysis, job, gpx_path, name, save, komoot)
+    _pool.submit(_run_analysis, job, gpx_path, name, save, komoot, strava, strava_speed)
     return job
 
 
-def _run_analysis(job, gpx_path, name, save, komoot):
+def _run_analysis(job, gpx_path, name, save, komoot, strava="", strava_speed=None):
     _update(job, status="running", stage="Начинаю")
     try:
         card, err = asyncio.run(pipeline.analyze_gpx(gpx_path, _progress_cb(job), name))
@@ -111,7 +112,11 @@ def _run_analysis(job, gpx_path, name, save, komoot):
         route_library.keep_upload(aid, gpx_path)
         route_id = None
         if save:
-            item = route_library.add(name, gpx_path, komoot=komoot, kind=analysis_store.route_kind(payload))
+            item = route_library.add(name, gpx_path, komoot=komoot, strava=strava,
+                                     kind=analysis_store.route_kind(payload))
+            if strava:
+                # Strava's estimate from the athlete's own pace (None when it has none)
+                item = route_library.update(item["id"], strava_speed=strava_speed) or item
             if komoot and "komoot_speed" not in item:
                 # here, in the background — not later inside a list request
                 item = route_library.update(item["id"], komoot_speed=komoot_api.fetch_speed(komoot)) or item
