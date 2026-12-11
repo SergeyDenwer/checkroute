@@ -166,7 +166,7 @@ def disconnect(user: str) -> None:
 
 # bike sport types with a GPS track (virtual rides have none)
 RIDE_TYPES = {"Ride", "GravelRide", "MountainBikeRide", "EBikeRide", "EMountainBikeRide", "Velomobile", "Handcycle"}
-PER_PAGE = 30
+PER_PAGE = 100                   # Strava allows up to 200; one request either way
 THIN_M = 10                      # recorded tracks are ~1 point/s: keep points at least this far apart
 
 
