@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from urllib.parse import parse_qsl
 
@@ -148,22 +149,51 @@ def _ride_settings(route):
     return start, ride_weather.DEFAULT_SPEED_KMH, "default", k_speed
 
 
-# Road day squares: (aid, start, speed, half-hour) → days; the forecast cache lives an hour
-_road_days_cache: dict = {}
+# Road day squares. Computed by one background thread, one route at a time: computing them
+# inside /api/library ran 7 routes per request, several requests in parallel, and got the
+# API OOM-killed on the 1 GB droplet. The list only reads what is ready.
+ROAD_DAYS_TTL_S = 1800
+_road_days_cache: dict = {}        # route id → (key, computed at, days)
+_road_days_queue: dict = {}        # route id → (key, route, aid) waiting to be computed
+_road_days_lock = threading.Lock()
+_road_days_wake = threading.Event()
 
 
-def _road_days(route: dict, payload: dict):
-    start, speed, _, _ = _ride_settings(route)
-    key = (route.get("last_aid"), start, float(speed), int(time.time() // 1800))
-    if key not in _road_days_cache:
-        if len(_road_days_cache) > 200:
-            _road_days_cache.clear()
+def _road_days_worker():
+    while True:
+        _road_days_wake.wait()
+        with _road_days_lock:
+            if not _road_days_queue:
+                _road_days_wake.clear()
+                continue
+            rid, (key, route, aid) = next(iter(_road_days_queue.items()))
+            del _road_days_queue[rid]
+        start, speed, _, _ = _ride_settings(route)
         try:
-            _road_days_cache[key] = ride_weather.road_days(payload, start, float(speed))
-        except Exception as e:      # the list must load even if the weather doesn't
+            payload = analysis_store.load(aid)
+            days = ride_weather.road_days(payload, start, float(speed)) if payload else None
+        except Exception as e:
             logger.warning("road days %s: %r", route.get("name"), e)
-            return None
-    return _road_days_cache[key]
+            days = None
+        with _road_days_lock:
+            _road_days_cache[rid] = (key, time.time(), days)
+
+
+threading.Thread(target=_road_days_worker, name="road-days", daemon=True).start()
+
+
+def _road_days(route: dict):
+    """The latest road day squares of a route (possibly a bit stale, None until the first
+    computation); queues a recomputation when they are old or the route settings changed."""
+    start, speed, _, _ = _ride_settings(route)
+    key = (route.get("last_aid"), start, float(speed))
+    with _road_days_lock:
+        got = _road_days_cache.get(route["id"])
+        if not got or got[0] != key or time.time() - got[1] > ROAD_DAYS_TTL_S:
+            _road_days_queue[route["id"]] = (key, dict(route), route.get("last_aid"))
+            _road_days_wake.set()
+        # days of another analysis / other settings are still better than nothing for a while
+        return got[2] if got else None
 
 
 @app.get("/api/analyses/{aid}/ride")
@@ -343,7 +373,7 @@ def library(user: dict = Depends(require_user)):
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in p["days"]] if p else [],
             # road routes: share of the ride on wet asphalt / in the rain per day
-            "road_days": _road_days(r, p) if p and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
+            "road_days": _road_days(r) if p and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
         })
     return {"items": items, "active": route_library.active_count(routes),
             "active_by_kind": {k: route_library.active_count(routes, k) for k in route_library.KINDS},

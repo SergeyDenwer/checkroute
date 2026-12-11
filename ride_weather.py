@@ -100,6 +100,20 @@ def _hourly_at(hourly: dict, index: dict, t: datetime):
     }
 
 
+def _weighted_median(pairs):
+    """Value that holds on at least half of the distance: [(value, km)] → value."""
+    pairs = sorted(pairs)
+    total = sum(w for _, w in pairs)
+    if not pairs or not total:
+        return pairs[len(pairs) // 2][0] if pairs else None
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= total / 2:
+            return v
+    return pairs[-1][0]
+
+
 def _weather(payload: dict):
     """Weather cells of the route's checkpoints: (cell index per point, Open-Meteo responses,
     road wetness cache shared across dates)."""
@@ -205,6 +219,8 @@ def _summary(rows: list, speed: float) -> dict:
         "gust_max": max(gusts) if gusts else None,
         "cloud_mean": round(sum(clouds) / len(clouds)) if clouds else None,
         "pop_max": max(pops) if pops else None,
+        "pop_typ": _weighted_median([(r["pop"], st) for r, st in zip(rows, steps)
+                                     if not r.get("beyond") and r.get("pop") is not None]),
         "partial": len(known) < len(rows),      # part of the ride is beyond the forecast
         **_road_summary(rows, steps),
     }
