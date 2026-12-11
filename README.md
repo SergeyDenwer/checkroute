@@ -24,7 +24,7 @@ retired; the bot's snapshot is kept separately.
 | `second_opinion.py` | Open-Meteo's soil-moisture model vs ours, on a common percentile scale |
 | `net.py` | HTTP retries, Open-Meteo limit error, on-disk JSON caches |
 | `jobs.py` | background jobs (thread + own event loop), push on completion |
-| `strava.py` | Strava OAuth (per-user tokens, refreshed) and route import (list, GPX) |
+| `strava.py` | Strava OAuth (per-user tokens, refreshed) and ride import (list, recorded track → GPX) |
 | `komoot.py` | Komoot tour link → GPX |
 | `push.py` | push via Expo Push Service, `data/devices.json` |
 | `sessions.py` | sessions after Google sign-in, `data/sessions.json` |
@@ -79,8 +79,8 @@ Every `/api/*` endpoint except login and health requires `Authorization: Bearer 
 | POST | `/api/strava/connect` | authorize URL (one-time state) for the app's auth session |
 | GET | `/api/strava/callback` | OAuth redirect from Strava → tokens saved (`data/strava.json`) → `checkroute://strava?ok=1` or `?error=` |
 | DELETE | `/api/strava` | disconnect (deauthorize, forget tokens) |
-| GET | `/api/strava/routes` | the user's bike routes in Strava (name, km, climb, planned speed) |
-| POST | `/api/analyze/strava` `{route_id, save?}` | import a Strava route's GPX → analysis job (like Komoot; Strava's planned speed becomes the default) |
+| GET | `/api/strava/activities?page=` | a page of the user's rides in Strava (name, date, km, climb, moving speed), `more` |
+| POST | `/api/analyze/strava` `{activity_id, save?}` | import a ride's recorded track → analysis job (like Komoot; its moving speed becomes the default) |
 
 Job lifecycle: `queued → running → done | error`. While the app is open it
 polls `/api/jobs/{id}`; on completion the server sends a push (`data.job_id`,

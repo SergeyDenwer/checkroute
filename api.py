@@ -252,23 +252,23 @@ def strava_disconnect(user: dict = Depends(require_user)):
     return {"ok": True}
 
 
-@app.get("/api/strava/routes")
-def strava_routes(user: dict = Depends(require_user)):
-    """The user's bike routes in Strava (one request per 50 routes)."""
-    return {"items": _strava(strava.routes, user["key"])}
+@app.get("/api/strava/activities")
+def strava_activities(page: int = 1, user: dict = Depends(require_user)):
+    """One page of the user's rides in Strava (one Strava request): {"items", "more"}."""
+    return _strava(strava.activities, user["key"], page)
 
 
 class StravaImport(BaseModel):
-    route_id: str
+    activity_id: str
     save: bool = True
 
 
 @app.post("/api/analyze/strava")
 def analyze_strava(body: StravaImport, user: dict = Depends(require_user)):
-    """Strava route → background analysis job (see /api/jobs/{id})."""
+    """A Strava ride's track → background analysis job (see /api/jobs/{id})."""
     path = jobs.temp_gpx_path()
     try:
-        meta = _strava(strava.route_gpx, user["key"], body.route_id, path)
+        meta = _strava(strava.activity_gpx, user["key"], body.activity_id, path)
     except HTTPException:
         os.unlink(path)
         raise
