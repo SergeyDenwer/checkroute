@@ -277,7 +277,7 @@ ROAD_DAY_LEVELS = (5, 25, 60)   # % of the distance: < 5 dry, < 25 wet in places
 
 def road_days(payload: dict, start: str, speed_kmh: float, stops=None) -> list:
     """Per forecast day of the analysis: {"date", "level" 0–3 or None beyond the forecast,
-    "wet_pct", "ice"} for a ride at start / speed."""
+    "wet_pct", "ice", "wind", "head", "gust"} for a ride at start / speed."""
     weather = _weather(payload)
     out = []
     for d in payload["days"]:
@@ -295,5 +295,19 @@ def road_days(payload: dict, start: str, speed_kmh: float, stops=None) -> list:
         pct = round(100 * wet / total)
         level = sum(pct >= t for t in ROAD_DAY_LEVELS)
         out.append({"date": d["date"], "level": level, "wet_pct": pct,
-                    "ice": any(r.get("road") == "ice" for r, _ in known)})
+                    "ice": any(r.get("road") == "ice" for r, _ in known),
+                    **_wind_day(known)})
     return out
+
+
+def _wind_day(known: list) -> dict:
+    """Wind over the ride, weighted by distance: mean speed, mean along-track component
+    (positive — headwind) and the strongest gust, m/s."""
+    w = [(r, s) for r, s in known if r.get("wind") is not None]
+    total = sum(s for _, s in w)
+    if not total:
+        return {}
+    gusts = [r["gust"] for r, _ in w if r.get("gust") is not None]
+    return {"wind": round(sum(r["wind"] * s for r, s in w) / total, 1),
+            "head": round(sum((r.get("head") or 0) * s for r, s in w) / total, 1) + 0.0,   # no -0.0
+            "gust": max(gusts) if gusts else None}
