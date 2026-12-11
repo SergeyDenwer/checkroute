@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import analysis_store
+import komoot as komoot_api
 import pipeline
 import push
 import route_library
@@ -26,7 +27,9 @@ from trail_moisture_v4 import WeatherLimitError
 
 logger = logging.getLogger("checkroute.jobs")
 
-MAX_PARALLEL_JOBS = int(os.getenv("MAX_PARALLEL_JOBS", "2"))
+# jobs mostly wait: the heavy part is limited to one at a time in pipeline._analyze_gpx,
+# so a queued refresh doesn't starve a GPX import
+MAX_PARALLEL_JOBS = int(os.getenv("MAX_PARALLEL_JOBS", "4"))
 REFRESH_PARALLEL = int(os.getenv("REFRESH_PARALLEL", "2"))   # routes computed concurrently within one refresh
 KEEP_JOBS_S = 24 * 3600
 # temporary GPX files live in cache/: under the systemd sandbox /tmp may be read-only
@@ -115,6 +118,9 @@ def _run_analysis(job, gpx_path, name, save, komoot):
         route_id = None
         if save:
             item = route_library.add(name, gpx_path, komoot=komoot, kind=analysis_store.route_kind(payload))
+            if komoot and "komoot_speed" not in item:
+                # here, in the background — not later inside a list request
+                item = route_library.update(item["id"], komoot_speed=komoot_api.fetch_speed(komoot)) or item
             route_library.set_analysis(item["id"], aid)
             route_id = item["id"]
             _update(job, archived=bool(item.get("archived")))

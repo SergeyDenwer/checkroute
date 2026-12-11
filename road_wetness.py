@@ -321,7 +321,7 @@ def road_along(points: list, cell_index: list, recent: list, arrivals: list, cac
             # first hour after arrival when the edge of the road is below the "wet" threshold
             for j in range(k + 1, len(sim)):
                 if not sim[j]["rain"] and sim[j]["w"] < WET_MM:
-                    row["dry_t"] = (h_end + timedelta(hours=j - k)).strftime("%H:%M")
+                    row["dry_at"] = h_end + timedelta(hours=j - k)   # datetime: compare across midnight
                     break
         out.append(row)
     return out

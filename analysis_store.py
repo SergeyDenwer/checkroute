@@ -11,7 +11,7 @@ import logging
 import os
 import uuid
 from datetime import datetime
-from typing import List, Optional
+from typing import Callable, List, Optional, Set
 
 from route_result import RouteMapData, bad_stretches, nearest_point_index, stretch_trend
 
@@ -164,10 +164,25 @@ def _files_newest_first() -> List[str]:
     return sorted(paths, key=os.path.getmtime, reverse=True)
 
 
+# ids that pruning must keep (the latest analyses of active routes); set by route_library
+protected_ids: Callable[[], Set[str]] = lambda: set()
+
+
 def _prune() -> None:
+    keep = protected_ids()
     for path in _files_newest_first()[MAX_STORED:]:
+        if os.path.basename(path)[:-5] in keep:
+            continue
         try:
             os.remove(path)
+        except OSError:
+            pass
+
+
+def delete(aid: str) -> None:
+    if _valid_id(aid or ""):
+        try:
+            os.remove(os.path.join(STORE_DIR, f"{aid}.json"))
         except OSError:
             pass
 

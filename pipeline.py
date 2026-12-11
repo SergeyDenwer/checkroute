@@ -8,7 +8,8 @@ progress — async callback (stage text, fraction 0…1) for the status shown in
 import asyncio
 import logging
 import os
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 
 from route_result import (
     RouteCardData, ForecastRow, RouteMapData, MapDay,
@@ -99,7 +100,22 @@ async def analyze_gpx(gpx_path: str, progress=None, route_name: str = ""):
         return None, e.user_message()
 
 
+# One heavy analysis at a time across all jobs (OSM / DEM / weather payloads and the gpx
+# tree add up to hundreds of MB; the droplet has 1 GB and no swap)
+_heavy = threading.Semaphore(int(os.getenv("HEAVY_ANALYSES", "1")))
+
+
 async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
+    if not _heavy.acquire(blocking=False):
+        await progress("Жду, пока посчитается другой маршрут", 0.0)
+        await asyncio.to_thread(_heavy.acquire)
+    try:
+        return await _analyze_gpx_now(gpx_path, progress, route_name)
+    finally:
+        _heavy.release()
+
+
+async def _analyze_gpx_now(gpx_path: str, progress, route_name: str = ""):
     points = parse_gpx(gpx_path)
     if not points:
         return None, "❌ GPX файл пустой или повреждён"
@@ -278,7 +294,10 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
             logger.warning(f"Point {idx} error: {e}")
             progress_lines.append(f"  км {dist_km:.1f} — ❌ ошибка")
 
-    if not results:
+    # all asphalt (no unpaved point at all): nothing to simulate, but the route is still
+    # worth saving — the road tab only needs the weather along the ride
+    all_paved = not results and not unpaved_pairs and "paved" in point_status
+    if not results and not all_paved:
         return None, "❌ Не удалось получить данные погоды ни для одной точки"
 
     agg = aggregate_status(results)
@@ -298,8 +317,8 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
     # Build forecast rows — 7 days in chronological order,
     # and each point's per-day state for the map (today + 6 days)
     forecast_rows = []
-    forecast_info = forecast_trail_drying(results, verbose=False)
-    soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results)
+    forecast_info = forecast_trail_drying(results, verbose=False) if results else None
+    soil_ref = await asyncio.to_thread(fetch_soil_reference_for, results) if results else None
     second_opinion = soil_second_opinion(results, soil_ref) if soil_ref else None
     if second_opinion:
         logger.info("second opinion: %s", second_opinion)
@@ -341,6 +360,13 @@ async def _analyze_gpx(gpx_path: str, progress, route_name: str = ""):
                 map_days.append(MapDay(date=ds["date"], label=date_label, level=level,
                                        statuses=statuses, rain_mm=ds.get("avg_rain", 0.0),
                                        moisture=moisture, phases=phases))
+
+    if all_paved:
+        for k in range(1, 7):
+            d = today + timedelta(days=k)
+            map_days.append(MapDay(date=d.isoformat(), label=_day_label(d, today), level=4,
+                                   statuses=list(point_status), moisture=[None] * len(point_status),
+                                   phases=[None] * len(point_status)))
 
     _fill_model_layers(map_days, results, soil_ref)
 
@@ -388,15 +414,15 @@ def _fill_model_layers(map_days: list, results: list, soil_ref) -> None:
                 day.om_rel[i] = om_relative(soil_ref[k], day.date)
 
 
-def is_fresh(route: dict, max_min: int = REUSE_MIN) -> bool:
+def is_fresh(route: dict, max_min: int = REUSE_MIN, payload: dict = None) -> bool:
     """Whether the route's analysis is younger than max_min minutes, starts from today and
-    has the current payload version."""
+    has the current payload version. payload — the already loaded analysis, if any."""
     if not route.get("last_aid") or not route.get("analyzed_at"):
         return False
     age = datetime.now() - datetime.fromisoformat(route["analyzed_at"])
     if age.total_seconds() > max_min * 60:
         return False
-    p = analysis_store.load(route["last_aid"])
+    p = payload if payload is not None else analysis_store.load(route["last_aid"])
     return (bool(p) and p["days"][0]["date"] == datetime.now().date().isoformat()
             and p.get("version", 1) >= analysis_store.PAYLOAD_VERSION)
 

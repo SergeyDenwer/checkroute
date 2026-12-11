@@ -20,7 +20,7 @@ import os
 
 logger = logging.getLogger(__name__)
 import gpxpy
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 
 SOIL_PARAMS = {
@@ -309,12 +309,16 @@ def _raise_if_quota_exhausted(resp) -> None:
         raise WeatherLimitError(reason)
 
 
+class HTTPStatusError(Exception):
+    """A response code that a retry won't fix (4xx other than 429)."""
+
+
 def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
     """
-    GET request with exponential backoff. Keeps hammering until it succeeds.
-    Retries on 429 / 503 / 504 / timeout / network errors.
-    On non-retryable codes (4xx other than 429) raises immediately.
-    max_retries=10: total wait up to ~6 minutes over a chain of failures.
+    GET request with exponential backoff.
+    Retries on 429 / 5xx / timeout / network errors; a 4xx other than 429 is the request's
+    own fault and raises HTTPStatusError at once.
+    max_retries=10: the sleeps add up to ~8 minutes over a chain of failures.
     """
     for attempt in range(max_retries):
         try:
@@ -330,8 +334,10 @@ def _http_get_retry(url, params=None, timeout=60, max_retries=10, base_delay=2):
                                attempt + 1, max_retries, delay)
                 time.sleep(delay)
                 continue
+            if 400 <= resp.status_code < 500:
+                raise HTTPStatusError(f"HTTP {resp.status_code}: {resp.text[:200]}")
             raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
-        except WeatherLimitError:
+        except (WeatherLimitError, HTTPStatusError):
             raise
         except requests.exceptions.Timeout:
             delay = min(base_delay * (2 ** attempt), 120)
@@ -658,7 +664,7 @@ def _overpass_post(query: str, timeout: int) -> requests.Response:
                 # Some mirrors, when broken, return 200 with an HTML error page
                 # instead of JSON — treat it as a server failure and move to the next one.
                 try:
-                    resp.json()
+                    resp.parsed = resp.json()     # parsed once; callers read .parsed
                     return resp
                 except ValueError:
                     m = re.search(r"Error</strong>:\s*([^<]+)", resp.text)
@@ -800,6 +806,7 @@ def _group_by_cell(lat_lon_pairs: list, cell_deg: float = WEATHER_CELL_DEG):
 RECENT_DAYS = 7
 FORECAST_DAYS = 7
 RECENT_TTL_S = int(os.getenv("WEATHER_RECENT_TTL_MIN", "60")) * 60
+RECENT_STALE_S = 6 * 3600       # an older file is still used when Open-Meteo fails
 HISTORY_KEEP_DAYS = 90
 # History source. "historical" — the Historical Forecast API: archived runs of the same
 # high-resolution models (ICON/ECMWF IFS, ~7–9 km) as the forecast, so history, recent
@@ -867,31 +874,73 @@ def _om_batch(url: str, cells: list, params: dict) -> list:
     return out
 
 
+# Parsed recent-weather files by path: (mtime, data). One analysis reads the same cells
+# three times (history, rain now, forecast), and ride / road-day requests read them again;
+# ~250 KB of Python objects per cell, bounded. The data is shared: callers must not mutate it.
+_RECENT_MEMO_MAX = 150
+_recent_memo: "OrderedDict[str, tuple]" = OrderedDict()
+_recent_memo_lock = threading.Lock()
+# one Open-Meteo fetch of missing cells at a time: two analyses missing the same cells
+# would otherwise both pay quota for them
+_recent_fetch_lock = threading.Lock()
+
+
+def _recent_read(path: str, max_age_s: float):
+    """Cached file if younger than max_age_s (None otherwise), through the memo."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    if time.time() - mtime >= max_age_s:
+        return None
+    with _recent_memo_lock:
+        hit = _recent_memo.get(path)
+        if hit and hit[0] == mtime:
+            _recent_memo.move_to_end(path)
+            return hit[1]
+    data = _read_json(path)
+    if data is not None:
+        with _recent_memo_lock:
+            _recent_memo[path] = (mtime, data)
+            while len(_recent_memo) > _RECENT_MEMO_MAX:
+                _recent_memo.popitem(last=False)
+    return data
+
+
 def _recent_for_cells(cells: list) -> list:
-    """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S."""
+    """Recent days + forecast + next hours per cell, cached for RECENT_TTL_S. When Open-Meteo
+    fails, falls back to an older cached file (up to RECENT_STALE_S) rather than failing."""
     # version in the name: v2 wind in m/s, v3 full hourly forecast, v4 apparent temperature,
     # v5 cloud cover and precipitation probability, v6 radiation / dew point / snow depth
-    out = [None] * len(cells)
-    missing = []
-    for i, (lat, lon) in enumerate(cells):
-        path = os.path.join(WEATHER_DIR, f"recent6_{_cell_key(lat, lon)}.json")
-        try:
-            if time.time() - os.path.getmtime(path) < RECENT_TTL_S:
-                out[i] = _read_json(path)
-        except OSError:
-            pass
-        if out[i] is None:
-            missing.append(i)
+    paths = [os.path.join(WEATHER_DIR, f"recent6_{_cell_key(lat, lon)}.json") for lat, lon in cells]
+    out = [_recent_read(p, RECENT_TTL_S) for p in paths]
+    missing = [i for i, d in enumerate(out) if d is None]
     if missing:
-        fresh = _om_batch("https://api.open-meteo.com/v1/forecast", [cells[i] for i in missing], {
-            "daily": ",".join(DAILY_VARS),
-            "hourly": ",".join(HOURLY_VARS),
-            "past_days": RECENT_DAYS,
-            "forecast_days": FORECAST_DAYS + 1,
-        })
-        for i, d in zip(missing, fresh):
-            out[i] = d
-            _write_json(os.path.join(WEATHER_DIR, f"recent6_{_cell_key(*cells[i])}.json"), d)
+        with _recent_fetch_lock:
+            # another thread may have fetched them while we waited
+            for i in missing:
+                out[i] = _recent_read(paths[i], RECENT_TTL_S)
+            missing = [i for i, d in enumerate(out) if d is None]
+            if missing:
+                try:
+                    fresh = _om_batch("https://api.open-meteo.com/v1/forecast", [cells[i] for i in missing], {
+                        "daily": ",".join(DAILY_VARS),
+                        "hourly": ",".join(HOURLY_VARS),
+                        "past_days": RECENT_DAYS,
+                        "forecast_days": FORECAST_DAYS + 1,
+                    })
+                except Exception:
+                    stale = [_recent_read(paths[i], RECENT_STALE_S) for i in missing]
+                    if any(d is None for d in stale):
+                        raise
+                    logger.warning("weather recent: fetch failed, using cached data up to %d h old",
+                                   RECENT_STALE_S // 3600)
+                    fresh = stale
+                else:
+                    for i, d in zip(missing, fresh):
+                        _write_json(paths[i], d)
+                for i, d in zip(missing, fresh):
+                    out[i] = d
     logger.info("weather recent: %d cells, %d from cache", len(cells), len(cells) - len(missing))
     return out
 
@@ -1378,7 +1427,7 @@ out body geom;"""
             logger.warning("fetch_surface_and_forest_batch HTTP %s → error/False", resp.status_code)
             return ["error"] * len(lat_lon_pairs), [False] * len(lat_lon_pairs), [None] * len(lat_lon_pairs)
 
-        elements = resp.json().get("elements", [])
+        elements = resp.parsed.get("elements", [])
         break
 
     if elements is None:
@@ -1479,7 +1528,7 @@ out body geom;"""
             logger.warning("fetch_forest_flags_batch HTTP %s → all False", resp.status_code)
             return [False] * len(lat_lon_pairs)
 
-        elements = resp.json().get("elements", [])
+        elements = resp.parsed.get("elements", [])
         break
 
     if elements is None:
@@ -1574,6 +1623,7 @@ ELEVATION_URL = "https://api.opentopodata.org/v1/srtm30m"
 ELEVATION_CHUNK = 100
 ELEVATION_MIN_INTERVAL_S = 1.1
 _elevation_last_call = 0.0
+_elevation_lock = threading.Lock()
 
 
 def _fetch_elevations(locations: list) -> list:
@@ -1582,13 +1632,16 @@ def _fetch_elevations(locations: list) -> list:
     out = []
     for i in range(0, len(locations), ELEVATION_CHUNK):
         chunk = locations[i:i + ELEVATION_CHUNK]
-        wait = _elevation_last_call + ELEVATION_MIN_INTERVAL_S - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        resp = _http_get_retry(ELEVATION_URL, params={
-            "locations": "|".join(f"{la:.6f},{lo:.6f}" for la, lo in chunk),
-        }, timeout=30, max_retries=5)
-        _elevation_last_call = time.time()
+        # the 1 request/s limit is per service, not per analysis: hold the lock across
+        # the wait and the call
+        with _elevation_lock:
+            wait = _elevation_last_call + ELEVATION_MIN_INTERVAL_S - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            resp = _http_get_retry(ELEVATION_URL, params={
+                "locations": "|".join(f"{la:.6f},{lo:.6f}" for la, lo in chunk),
+            }, timeout=30, max_retries=5)
+            _elevation_last_call = time.time()
         res = resp.json().get("results") or []
         if len(res) != len(chunk):
             raise Exception(f"elevation: expected {len(chunk)} results, got {len(res)}")

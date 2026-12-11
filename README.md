@@ -33,8 +33,10 @@ snapshot is kept separately.
 Saved routes are gravel or paved (under 5% unpaved — only the weather along the ride
 matters), from the latest analysis. Each kind has its own active list (at most
 `MAX_ACTIVE_ROUTES`, default 10, recomputed by the batch refresh of that tab); the
-archive is shared and recomputed only on request. A route added while the active list
-of its kind is full goes to the archive.
+archive is shared and keeps no analysis: archiving deletes it, and it is recomputed when
+the route is opened or returned. A route added while the active list of its kind is full
+goes to the archive. Only one heavy analysis runs at a time (`HEAVY_ANALYSES`, default 1),
+the rest of the jobs wait for it.
 
 ## API
 

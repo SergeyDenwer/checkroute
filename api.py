@@ -128,19 +128,20 @@ def get_analysis(aid: str, user: dict = Depends(require_user)):
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
-def _komoot_speed(route: dict):
-    """Planned Komoot speed of a saved route, fetched once and cached in the library."""
+def _komoot_speed(route: dict, fetch: bool = True):
+    """Planned Komoot speed of a saved route, fetched once and cached in the library.
+    fetch=False — only the cached value (for /api/library: no network inside the list)."""
     if not route.get("komoot"):
         return None
-    if "komoot_speed" not in route:
+    if "komoot_speed" not in route and fetch:
         route = route_library.update(route["id"], komoot_speed=komoot.fetch_speed(route["komoot"])) or route
     return route.get("komoot_speed")
 
 
-def _ride_settings(route):
+def _ride_settings(route, fetch: bool = True):
     """Start, speed, speed source and Komoot speed of a saved route (or the defaults):
     saved settings → Komoot's planned speed → 09:00 / 18 km/h."""
-    k_speed = _komoot_speed(route) if route else None
+    k_speed = _komoot_speed(route, fetch) if route else None
     start = (route or {}).get("ride_start") or ride_weather.DEFAULT_START
     if (route or {}).get("ride_speed"):
         return start, route["ride_speed"], "user", k_speed
@@ -168,15 +169,21 @@ def _road_days_worker():
                 continue
             rid, (key, route, aid) = next(iter(_road_days_queue.items()))
             del _road_days_queue[rid]
-        start, speed, _, _ = _ride_settings(route)
+        # the whole body under try: an exception must not kill the only worker thread
         try:
+            start, speed, _, _ = _ride_settings(route)
             payload = analysis_store.load(aid)
             days = ride_weather.road_days(payload, start, float(speed)) if payload else None
         except Exception as e:
             logger.warning("road days %s: %r", route.get("name"), e)
             days = None
         with _road_days_lock:
-            _road_days_cache[rid] = (key, time.time(), days)
+            if days is None and rid in _road_days_cache:
+                # keep the last good squares; retry after the TTL
+                old_key, _, old_days = _road_days_cache[rid]
+                _road_days_cache[rid] = (old_key, time.time(), old_days)
+            else:
+                _road_days_cache[rid] = (key, time.time(), days)
 
 
 threading.Thread(target=_road_days_worker, name="road-days", daemon=True).start()
@@ -185,7 +192,7 @@ threading.Thread(target=_road_days_worker, name="road-days", daemon=True).start(
 def _road_days(route: dict):
     """The latest road day squares of a route (possibly a bit stale, None until the first
     computation); queues a recomputation when they are old or the route settings changed."""
-    start, speed, _, _ = _ride_settings(route)
+    start, speed, _, _ = _ride_settings(route, fetch=False)
     key = (route.get("last_aid"), start, float(speed))
     with _road_days_lock:
         got = _road_days_cache.get(route["id"])
@@ -364,7 +371,7 @@ def library(user: dict = Depends(require_user)):
             "komoot": r.get("komoot", ""),
             "aid": r.get("last_aid") if p else None,
             "analyzed_at": _aware(r.get("analyzed_at")) if p else None,
-            "fresh": bool(p) and pipeline.is_fresh(r),
+            "fresh": bool(p) and pipeline.is_fresh(r, payload=p),
             "archived": bool(r.get("archived")),
             "archived_at": _aware(r.get("archived_at")),
             "length_km": p.get("length_km") if p else None,
@@ -395,7 +402,8 @@ def library_add(body: LibraryAdd, user: dict = Depends(require_user)):
     existing = route_library.find_by_aid(body.aid)
     if existing:
         return existing
-    item = route_library.add((body.name or payload["route_name"]).strip()[:120], path)
+    item = route_library.add((body.name or payload["route_name"]).strip()[:120], path,
+                             kind=analysis_store.route_kind(payload))
     route_library.set_analysis(item["id"], body.aid)
     return route_library.get(item["id"])
 

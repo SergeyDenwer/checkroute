@@ -9,8 +9,10 @@ Stored in DATA_DIR (default: data/ next to the code — not a cache, do not dele
 Routes are of two kinds (from the latest analysis): "gravel" and "paved" (under 5%
 unpaved, only the weather along the ride matters). Active routes are recomputed by the
 batch refresh; there are at most MAX_ACTIVE of them of each kind. Archived routes (one
-archive for both kinds) keep their last analysis and are only recomputed on request.
+archive for both kinds) are only computed on request.
 A route added while the active list of its kind is full goes straight to the archive.
+Archived routes keep no analysis: it is deleted on archiving (and recomputed on return or
+when opened), so old payloads never pile up or get out of date.
 
 Written by the API and background jobs (threads), so every change happens under a file
 lock: read → modify → write atomically.
@@ -110,17 +112,15 @@ def gpx_path(rid: str) -> str:
 
 
 def add(name: str, src_gpx: str, komoot: str = "", kind: str = "gravel") -> dict:
-    """Add a route (a copy of the GPX). If the same Komoot tour or a route with the same
-    name already exists, update its track instead of creating a duplicate. A new route
-    goes to the archive when the active list of its kind is full. Returns the entry."""
+    """Add a route (a copy of the GPX). If the same Komoot tour is already saved, update its
+    track instead of creating a duplicate (names are not unique: two tours may share one).
+    A new route goes to the archive when the active list of its kind is full. Returns the entry."""
     with _locked():
         items = _load()
-        same = next((r for r in items if komoot and r.get("komoot") == komoot), None) or \
-            next((r for r in items if r["name"].casefold() == name.casefold()), None)
+        same = next((r for r in items if komoot and r.get("komoot") == komoot), None)
         if same is not None:
             shutil.copyfile(src_gpx, os.path.join(GPX_DIR, f"{same['id']}.gpx"))
-            if komoot:
-                same["komoot"] = komoot
+            same.pop("komoot_speed", None)     # the tour may have changed
             _write(items)
             return same
         rid = secrets.token_hex(6)
@@ -160,8 +160,13 @@ def set_archived(rid: str, archived: bool) -> Optional[dict]:
             raise ActiveLimitError(kind_of(r))
         r["archived"] = archived
         r["archived_at"] = datetime.now().isoformat(timespec="seconds") if archived else None
+        old_aid = r.get("last_aid") if archived else None
+        if archived:
+            r["last_aid"] = r["analyzed_at"] = None
         _write(items)
-        return r
+    if old_aid:
+        analysis_store.delete(old_aid)
+    return r
 
 
 def update(rid: str, **fields) -> Optional[dict]:
@@ -191,7 +196,9 @@ def remove(rid: str) -> bool:
 
 
 def set_analysis(rid: str, aid: str) -> None:
-    """Record the route's latest analysis; the kind (gravel / paved) follows from it."""
+    """Record the route's latest analysis; the kind (gravel / paved) follows from it. An
+    active route whose kind changes into a full list goes to the archive (keeping this
+    analysis: it was just computed and is about to be looked at)."""
     payload = analysis_store.load(aid)
     with _locked():
         items = _load()
@@ -199,9 +206,25 @@ def set_analysis(rid: str, aid: str) -> None:
             if r["id"] == rid:
                 r["last_aid"] = aid
                 r["analyzed_at"] = datetime.now().isoformat(timespec="seconds")
-                if payload:
-                    r["kind"] = analysis_store.route_kind(payload)
+                kind = analysis_store.route_kind(payload) if payload else kind_of(r)
+                if (kind != kind_of(r) and not r.get("archived")
+                        and active_count(items, kind) >= MAX_ACTIVE):
+                    r["archived"] = True
+                    r["archived_at"] = r["analyzed_at"]
+                r["kind"] = kind
         _write(items)
+
+
+def _active_aids() -> set:
+    """Latest analyses of active routes — never pruned. Read without the lock (the file is
+    replaced atomically, and pruning may run while a caller holds the lock)."""
+    try:
+        return {r["last_aid"] for r in (_read() or []) if r.get("last_aid") and not r.get("archived")}
+    except (OSError, ValueError):
+        return set()
+
+
+analysis_store.protected_ids = _active_aids
 
 
 def backfill_kinds() -> int:

@@ -174,12 +174,16 @@ def ride_forecast(payload: dict, date: str, start: str, speed_kmh: float, weathe
         if rd is not None and not row.get("beyond"):
             row["road"] = rd["cls"]
             row["road_w"] = rd["w"]
-            if "dry_t" in rd:
-                row["road_dry_t"] = rd["dry_t"]
+            if "dry_at" in rd:
+                row["road_dry_t"] = rd["dry_at"].strftime("%H:%M")
+                row["_dry_at"] = rd["dry_at"]
+    summary = _summary(out, speed_kmh)
+    for row in out:
+        row.pop("_dry_at", None)          # internal: only for the summary
     return {"date": date, "start": start, "speed": speed_kmh,
             "finish": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).strftime("%H:%M"),
             "finish_next_day": (t0 + timedelta(hours=payload["length_km"] / speed_kmh)).date() > t0.date(),
-            "points": out, "summary": _summary(out, speed_kmh)}
+            "points": out, "summary": summary}
 
 
 def _r(v, nd):
@@ -236,7 +240,7 @@ def _road_summary(rows: list, steps: list) -> dict:
     def pct(classes):
         return round(100 * sum(s for r, s in paved if r["road"] in classes) / total)
 
-    dry_ts = [r["road_dry_t"] for r, _ in paved if r.get("road_dry_t")]
+    dry_ts = [r["_dry_at"] for r, _ in paved if r.get("_dry_at")]
     return {
         "road_paved_km": round(total, 1),
         "road_wet_pct": pct(RW.WET_CLASSES),
@@ -244,7 +248,8 @@ def _road_summary(rows: list, steps: list) -> dict:
         "road_melt_pct": pct({"melt"}),
         "road_ice_pct": pct({"ice"}),
         "road_snow_pct": pct({"snow"}),
-        "road_dry_t": max(dry_ts) if dry_ts else None,   # all of the wet part is dry by then
+        # all of the wet part is dry by then (datetimes: an evening ride may dry after midnight)
+        "road_dry_t": max(dry_ts).strftime("%H:%M") if dry_ts else None,
     }
 
 
