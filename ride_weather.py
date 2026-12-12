@@ -278,7 +278,8 @@ ROAD_DAY_LEVELS = (5, 25, 60)   # % of the distance: < 5 dry, < 25 wet in places
 
 def road_days(payload: dict, start: str, speed_kmh: float, stops=None) -> list:
     """Per forecast day of the analysis: {"date", "level" 0–3 or None beyond the forecast,
-    "wet_pct", "ice", "wind", "head", "gust"} for a ride at start / speed."""
+    "wet_pct", "ice", "wind", "head", "gust", "temp", "feels"} for a ride at start / speed.
+    Gravel routes use only the wind and temperature (their squares show the mud)."""
     weather = _weather(payload)
     out = []
     for d in payload["days"]:
@@ -297,7 +298,21 @@ def road_days(payload: dict, start: str, speed_kmh: float, stops=None) -> list:
         level = sum(pct >= t for t in ROAD_DAY_LEVELS)
         out.append({"date": d["date"], "level": level, "wet_pct": pct,
                     "ice": any(r.get("road") == "ice" for r, _ in known),
-                    **_wind_day(known)})
+                    **_wind_day(known), **_temp_day(known)})
+    return out
+
+
+def _temp_day(known: list) -> dict:
+    """Temperature over the ride, weighted by distance: mean air and "feels like", min / max air, °C."""
+    out = {}
+    for key, src in (("temp", "temp"), ("feels", "feels")):
+        w = [(r[src], s) for r, s in known if r.get(src) is not None]
+        total = sum(s for _, s in w)
+        if total:
+            out[key] = round(sum(v * s for v, s in w) / total, 1)
+    temps = [r["temp"] for r, _ in known if r.get("temp") is not None]
+    if temps:
+        out["temp_min"], out["temp_max"] = min(temps), max(temps)
     return out
 
 

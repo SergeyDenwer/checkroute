@@ -54,13 +54,13 @@ def ride_settings(route, fetch: bool = True):
 
 
 def update_road_days(rid: str) -> None:
-    """Recompute and store the road day squares of a route (None for gravel / archived /
-    not analysed routes). On failure the previous squares stay."""
+    """Recompute and store the day squares of a route's ride (wet asphalt, wind,
+    temperature; None for archived / not analysed routes). On failure the previous squares stay."""
     route = route_library.get(rid)
     if route is None:
         return
     payload = analysis_store.load(route["last_aid"]) if route.get("last_aid") else None
-    if payload is None or route.get("archived") or route_library.kind_of(route) != "paved":
+    if payload is None or route.get("archived"):
         route_library.update(rid, road_days=None)
         return
     try:

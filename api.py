@@ -314,11 +314,12 @@ def library(user: dict = Depends(require_user)):
             "kind": route_library.kind_of(r),
             "days": [{"date": d["date"], "label": d["label"], "level": d["level"]}
                      for d in analysis_store.current_days(p)] if p else [],
-            # road routes: share of the ride on wet asphalt / in the rain per day (stored:
-            # computed when the route is analysed and when its ride settings change)
+            # per day of the ride at the route's start / speed: wet asphalt share (road
+            # routes), wind and temperature (both kinds). Stored: computed when the route is
+            # analysed and when its ride settings change
             "road_days": [d for d in r["road_days"]
                           if d["date"] >= analysis_store.local_today(p.get("utc_offset_s")).isoformat()]
-                         if p and r.get("road_days") and route_library.kind_of(r) == "paved" and not r.get("archived") else None,
+                         if p and r.get("road_days") and not r.get("archived") else None,
         })
     return {"items": items, "active": route_library.active_count(routes),
             "active_by_kind": {k: route_library.active_count(routes, k) for k in route_library.KINDS},
